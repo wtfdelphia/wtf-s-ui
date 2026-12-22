@@ -19,7 +19,8 @@
 一条命令装好,全程无需交互:全自动会自动生成随机管理员账号密码和随机面板路径,装完直接打印访问信息。
 
 ```sh
-SUI_AUTO=1 bash <(curl -Ls https://raw.githubusercontent.com/wtfdelphia/wtf-s-ui/main/install.sh)
+TAG=$(curl -sI https://github.com/wtfdelphia/wtf-s-ui/releases/latest | tr -d '\r' | sed -n 's#.*tag/##p')
+SUI_AUTO=1 bash <(curl -Ls https://raw.githubusercontent.com/wtfdelphia/wtf-s-ui/$TAG/install.sh)
 ```
 
 ### 交互式安装
@@ -27,7 +28,8 @@ SUI_AUTO=1 bash <(curl -Ls https://raw.githubusercontent.com/wtfdelphia/wtf-s-ui
 想自己一步步设置端口、路径、账号密码,用普通模式:
 
 ```sh
-bash <(curl -Ls https://raw.githubusercontent.com/wtfdelphia/wtf-s-ui/main/install.sh)
+TAG=$(curl -sI https://github.com/wtfdelphia/wtf-s-ui/releases/latest | tr -d '\r' | sed -n 's#.*tag/##p')
+bash <(curl -Ls https://raw.githubusercontent.com/wtfdelphia/wtf-s-ui/$TAG/install.sh)
 ```
 
 装好后,在服务器上随时输入 `s-ui` 打开管理菜单(启动/停止/重启、改设置、改账号、SSL 证书、BBR 等)。
@@ -126,7 +128,8 @@ s-ui        # 菜单里选「卸载」
 这条**彻底清除**命令不依赖任何已安装的文件：
 
 ```sh
-bash <(curl -Ls https://raw.githubusercontent.com/wtfdelphia/wtf-s-ui/main/install.sh) purge
+TAG=$(curl -sI https://github.com/wtfdelphia/wtf-s-ui/releases/latest | tr -d '\r' | sed -n 's#.*tag/##p')
+bash <(curl -Ls https://raw.githubusercontent.com/wtfdelphia/wtf-s-ui/$TAG/install.sh) purge
 ```
 
 它会清掉：systemd 服务、`/etc/s-ui/`（含数据库）、`/usr/local/s-ui/`、

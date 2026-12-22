@@ -82,8 +82,47 @@ before_show_menu() {
     show_menu
 }
 
+# 脚本一律按 release tag 取,不引用 main/ 下的脚本(规则 §4.4.3)。
+# latest tag 读 releases/latest 跳转,不走 api.github.com(未登录限流严)。
+latest_tag() {
+    curl -sI "https://github.com/wtfdelphia/wtf-s-ui/releases/latest" \
+        | tr -d '\r' | sed -n 's#^[Ll]ocation:.*/tag/##p' | head -1
+}
+
+# fetch_script TAG NAME OUT:直连优先,国内镜像回退;下载后过 bash -n 才算成功。
+fetch_script() {
+    local tag="$1" name="$2" out="$3" raw src
+    raw="https://raw.githubusercontent.com/wtfdelphia/wtf-s-ui/${tag}/${name}"
+    for src in "$raw" "https://ghfast.top/$raw" "https://gh-proxy.com/$raw" "https://ghproxy.net/$raw"; do
+        if curl -Ls --max-time 30 -o "$out" "$src" && bash -n "$out" 2>/dev/null; then
+            return 0
+        fi
+    done
+    rm -f "$out"
+    return 1
+}
+
+# run_installer [ARGS...]:取 latest tag 的 install.sh 执行,参数透传。
+run_installer() {
+    local tag tmp
+    tag=$(latest_tag)
+    if [[ -z "$tag" ]]; then
+        LOGE "Failed to resolve latest release tag, please check whether the machine can connect Github"
+        return 1
+    fi
+    tmp=$(mktemp /tmp/s-ui-install.XXXXXX.sh)
+    if ! fetch_script "$tag" install.sh "$tmp"; then
+        LOGE "Failed to download install.sh (${tag}), please check whether the machine can connect Github"
+        return 1
+    fi
+    bash "$tmp" "$@"
+    local rc=$?
+    rm -f "$tmp"
+    return $rc
+}
+
 install() {
-    bash <(curl -Ls https://raw.githubusercontent.com/wtfdelphia/wtf-s-ui/main/install.sh)
+    run_installer
     if [[ $? == 0 ]]; then
         if [[ $# == 0 ]]; then
             start
@@ -102,7 +141,7 @@ update() {
         fi
         return 0
     fi
-    bash <(curl -Ls https://raw.githubusercontent.com/wtfdelphia/wtf-s-ui/main/install.sh)
+    run_installer
     if [[ $? == 0 ]]; then
         LOGI "Update is complete, Panel has automatically restarted "
         exit 0
@@ -118,12 +157,8 @@ custom_version() {
     exit 1
     fi
 
-    download_link="https://raw.githubusercontent.com/wtfdelphia/wtf-s-ui/main/install.sh"
-
-    install_command="bash <(curl -Ls $download_link) $panel_version"
-
     echo "Downloading and installing panel version $panel_version..."
-    eval $install_command
+    run_installer "$panel_version"
 }
 
 uninstall() {
@@ -341,12 +376,16 @@ show_log() {
 update_shell() {
     # Certificate verification stays on: this file is about to be installed as
     # /usr/bin/s-ui and run as root.
-    wget -O /usr/bin/s-ui -N https://github.com/wtfdelphia/wtf-s-ui/raw/main/s-ui.sh
-    if [[ $? != 0 ]]; then
+    local tag tmp
+    tag=$(latest_tag)
+    tmp=$(mktemp /tmp/s-ui-shell.XXXXXX.sh)
+    if [[ -z "$tag" ]] || ! fetch_script "$tag" s-ui.sh "$tmp"; then
+        rm -f "$tmp"
         echo ""
         LOGE "Failed to download script, Please check whether the machine can connect Github"
         before_show_menu
     else
+        mv "$tmp" /usr/bin/s-ui
         chmod +x /usr/bin/s-ui
         LOGI "Upgrade script succeeded, Please rerun the script" && exit 0
     fi

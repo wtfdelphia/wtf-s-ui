@@ -1,7 +1,6 @@
 package service
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -51,9 +50,10 @@ const (
 	// 脚本里只有在 /usr/local/s-ui/db/s-ui.db 不存在时才生成随机账号密码和端口,
 	// 已装过的机器走的是「保留现有设置」那条路 —— 否则 Web 点一下更新就会
 	// 把管理员锁在面板外面。
-	panelUpdaterURL      = "https://raw.githubusercontent.com/wtfdelphia/wtf-s-ui/main/install.sh"
-	panelReleaseAPI      = "https://api.github.com/repos/wtfdelphia/wtf-s-ui/releases/latest"
-	maxPanelUpdaterBytes = 2 << 20
+	// 脚本一律按 release tag 取,不引用 main/ 下的脚本:main 是官方存档加
+	// shim,新代码依赖它等于把更新入口绑在 shim 上(规则 §4.4.3)。
+	panelLatestReleaseURL = "https://github.com/wtfdelphia/wtf-s-ui/releases/latest"
+	maxPanelUpdaterBytes  = 2 << 20
 )
 
 // GetUpdateInfo 查 GitHub 上的最新 release,和本机版本比较。
@@ -85,7 +85,11 @@ func (s *PanelService) StartUpdate() error {
 		return fmt.Errorf("bash is required to run the panel updater: %w", err)
 	}
 
-	scriptPath, err := downloadPanelUpdater()
+	tag, err := fetchLatestPanelVersion()
+	if err != nil {
+		return err
+	}
+	scriptPath, err := downloadPanelUpdater(tag)
 	if err != nil {
 		return err
 	}
@@ -125,16 +129,40 @@ func (s *PanelService) StartUpdate() error {
 	return nil
 }
 
-func downloadPanelUpdater() (string, error) {
+// panelScriptURLs 是某个 tag 的 install.sh 的取法:直连优先,国内镜像回退
+// (与 install.sh 的 download_release 同一顺序)。
+func panelScriptURLs(tag string) []string {
+	raw := "https://raw.githubusercontent.com/wtfdelphia/wtf-s-ui/" + tag + "/install.sh"
+	return []string{
+		raw,
+		"https://ghfast.top/" + raw,
+		"https://gh-proxy.com/" + raw,
+		"https://ghproxy.net/" + raw,
+	}
+}
+
+func downloadPanelUpdater(tag string) (string, error) {
 	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Get(panelUpdaterURL)
-	if err != nil {
-		return "", fmt.Errorf("download panel updater: %w", err)
+	var resp *http.Response
+	var lastErr error
+	for _, url := range panelScriptURLs(tag) {
+		r, err := client.Get(url)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if r.StatusCode != http.StatusOK {
+			lastErr = fmt.Errorf("unexpected HTTP %d", r.StatusCode)
+			r.Body.Close()
+			continue
+		}
+		resp = r
+		break
+	}
+	if resp == nil {
+		return "", fmt.Errorf("download panel updater: %w", lastErr)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("download panel updater: unexpected HTTP %d", resp.StatusCode)
-	}
 
 	file, err := os.CreateTemp("", "s-ui-update-*.sh")
 	if err != nil {
@@ -163,26 +191,29 @@ func downloadPanelUpdater() (string, error) {
 	return path, nil
 }
 
+// fetchLatestPanelVersion 读 releases/latest 的跳转 Location 拿 tag,不走
+// api.github.com(未登录限流严,国内也常连不上)。
 func fetchLatestPanelVersion() (string, error) {
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Get(panelReleaseAPI)
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Head(panelLatestReleaseURL)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("GitHub API returned status %d", resp.StatusCode)
+	return parseLatestTagRedirect(resp.Header.Get("Location"))
+}
+
+func parseLatestTagRedirect(loc string) (string, error) {
+	idx := strings.LastIndex(loc, "/tag/")
+	if idx < 0 || idx+len("/tag/") >= len(loc) {
+		return "", fmt.Errorf("cannot parse latest panel release tag from redirect %q", loc)
 	}
-	var release struct {
-		TagName string `json:"tag_name"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&release); err != nil {
-		return "", err
-	}
-	if release.TagName == "" {
-		return "", fmt.Errorf("latest panel release tag is empty")
-	}
-	return release.TagName, nil
+	return loc[idx+len("/tag/"):], nil
 }
 
 // 版本形如 1.4.2-qs43(CI 会把 tag 去掉 v 后写进 config/version)。
