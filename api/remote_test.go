@@ -3,7 +3,7 @@ package api
 import "testing"
 
 func TestRemoteProxyWhitelist(t *testing.T) {
-	for _, action := range []string{"load", "save", "restartApp", "restartSb", "status", "settings"} {
+	for _, action := range []string{"load", "save", "restartApp", "restartSb", "status", "settings", "rules", "dnsservers", "dnsrules"} {
 		if !remoteProxyAllowed[action] {
 			t.Errorf("%q must be proxyable", action)
 		}
