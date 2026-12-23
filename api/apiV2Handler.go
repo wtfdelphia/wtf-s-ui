@@ -3,6 +3,8 @@ package api
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
+	"net/http"
 	"sync"
 	"time"
 
@@ -24,6 +26,14 @@ type APIv2Handler struct {
 	// deleteToken replace it from a gin handler on another connection.
 	tokensMu sync.RWMutex
 	tokens   []TokenInMemory
+	// reloadMu is held for a whole reload, so that loading the tokens from the
+	// database and installing them in memory happen as a single step. tokensMu
+	// only covers the swap and puts no order on two reloads: the one that read
+	// the table earlier could install its list later and revive a token that
+	// was deleted in between. It is not merged into tokensMu because the token
+	// check of every request takes that one and must never wait for the
+	// database.
+	reloadMu sync.Mutex
 }
 
 func NewAPIv2Handler(g *gin.RouterGroup) *APIv2Handler {
@@ -42,7 +52,25 @@ func (a *APIv2Handler) initRouter(g *gin.RouterGroup) {
 }
 
 func (a *APIv2Handler) postHandler(c *gin.Context) {
+	// checkToken saw the token as soon as the headers were in, but the client
+	// alone decides when its body ends -- as late as the server's ReadTimeout.
+	// Take the whole form in first and only then look the token up, so that a
+	// request kept open cannot be finished on a token that has since been
+	// deleted or has expired.
+	_, err := c.MultipartForm()
 	username := a.findUsername(c)
+	if username == "" {
+		jsonMsg(c, "", common.NewError("invalid token"))
+		return
+	}
+	// A multipart body that fails to parse is answered here and goes no
+	// further. FormFile and PostForm in the actions would otherwise start a
+	// second parse where this one gave up, and block on the remaining body
+	// after the token has been looked up.
+	if err != nil && !errors.Is(err, http.ErrNotMultipart) {
+		jsonMsg(c, "", err)
+		return
+	}
 	action := c.Param("postAction")
 
 	switch action {
@@ -62,6 +90,10 @@ func (a *APIv2Handler) postHandler(c *gin.Context) {
 		a.ApiService.SubConvert(c)
 	case "importdb":
 		a.ApiService.ImportDb(c)
+		// Same as in apiHandler: the cached tokens must follow the new database.
+		a.ReloadTokens()
+	case "delChanges":
+		a.ApiService.DelChanges(c)
 	case "closeSessions":
 		a.ApiService.CloseSessions(c)
 	case "getCertPing":
@@ -148,6 +180,9 @@ func (a *APIv2Handler) checkToken(c *gin.Context) {
 }
 
 func (a *APIv2Handler) ReloadTokens() {
+	a.reloadMu.Lock()
+	defer a.reloadMu.Unlock()
+
 	tokens, err := a.ApiService.LoadTokens()
 	if err != nil {
 		logger.Error("unable to load tokens: ", err)

@@ -38,6 +38,8 @@ type Inbound struct {
 	listener  *listener.Listener
 	service   *anytls.Service
 	sessions  *usersession.Registry
+	// accepted ends, with the inbound, the connections it is still serving.
+	accepted usersession.Accepted
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.AnyTLSInboundOptions) (adapter.Inbound, error) {
@@ -73,6 +75,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	}
 	inbound.service = service
 	inbound.sessions = usersession.NewRegistry()
+	inbound.sessions.SetLogins(logins(options.Users))
 	inbound.listener = listener.New(listener.Options{
 		Context:           ctx,
 		Logger:            logger,
@@ -83,24 +86,36 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	return inbound, nil
 }
 
-func (h *Inbound) Start(stage adapter.StartStage) error {
+func (h *Inbound) AcceptedConns() *usersession.Accepted {
+	return &h.accepted
+}
+
+func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStart {
 		return nil
 	}
+	// Added first, so run last: once the listener is closed.
+	scope.Add(h.accepted.Close)
 	if h.tlsConfig != nil {
 		err := h.tlsConfig.Start()
 		if err != nil {
 			return err
 		}
+		scope.Add(h.tlsConfig.Close)
 	}
-	return h.listener.Start()
-}
-
-func (h *Inbound) Close() error {
-	return common.Close(h.listener, h.tlsConfig)
+	err := h.listener.Start()
+	if err != nil {
+		return err
+	}
+	scope.Add(h.listener.Close)
+	return nil
 }
 
 func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	conn, onClose, ok := h.accepted.Track(conn, onClose)
+	if !ok {
+		return
+	}
 	if h.tlsConfig != nil {
 		tlsConn, err := tls.ServerHandshake(ctx, conn, h.tlsConfig)
 		if err != nil {
@@ -112,10 +127,14 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 	}
 	// NewConnection blocks for the whole anytls session, and every stream it
 	// opens shares one onClose, so the session is untracked here rather than
-	// from a close handler that fires on the first stream.
-	source := metadata.Source.String()
-	h.sessions.Track(source, conn)
-	defer h.sessions.Untrack(source)
+	// from a close handler that fires on the first stream. It is registered
+	// under a key of its own, handed to its streams through the context,
+	// because another connection of the same client may have the same source
+	// address.
+	session := h.sessions.NewKey()
+	h.sessions.Track(session, conn)
+	defer h.sessions.Untrack(session)
+	ctx = context.WithValue(ctx, sessionKey{}, session)
 	err := h.service.NewConnection(adapter.WithContext(ctx, &metadata), conn, metadata.Source, onClose)
 	if err != nil {
 		N.CloseOnHandshakeFailure(conn, onClose, err)
@@ -125,8 +144,13 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 
 type inboundHandler Inbound
 
+// sessionKey is the context key under which a stream finds the registry key of
+// the session it came in on.
+type sessionKey struct{}
+
 func (h *inboundHandler) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	if !h.sessions.Allowed(source.String()) {
+	session, _ := ctx.Value(sessionKey{}).(string)
+	if !h.sessions.Allowed(session) {
 		usersession.Reject(conn, onClose)
 		return
 	}
@@ -140,9 +164,10 @@ func (h *inboundHandler) NewConnectionEx(ctx context.Context, conn net.Conn, sou
 	metadata.Destination = destination.Unwrap()
 	if userName, _ := auth.UserFromContext[string](ctx); userName != "" {
 		metadata.User = userName
-		h.sessions.Bind(userName, source.String())
+		h.sessions.Bind(userName, session)
 		h.logger.InfoContext(ctx, "[", userName, "] inbound connection to ", metadata.Destination)
 	} else {
+		metadata.User = adapter.ContextFrom(ctx).User
 		h.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
 	}
 	h.router.RouteConnectionEx(ctx, conn, metadata, onClose)

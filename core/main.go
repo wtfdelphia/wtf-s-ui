@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 
+	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/util/common"
 
 	sb "github.com/sagernet/sing-box"
@@ -11,6 +12,7 @@ import (
 	_ "github.com/sagernet/sing-box/experimental/v2rayapi"
 	"github.com/sagernet/sing-box/option"
 	_ "github.com/sagernet/sing-box/transport/v2rayquic"
+	"github.com/sagernet/sing/service"
 )
 
 // Core owns the running sing-box instance. Everything mutable lives behind mu,
@@ -25,6 +27,13 @@ type Core struct {
 	mu        sync.RWMutex
 	isRunning bool
 	instance  *Box
+	// starting is the box of a start under way, and cancelStart ends it.
+	starting    *Box
+	cancelStart context.CancelCauseFunc
+	// Rows drained from instances that failed to start, waiting for the next
+	// DrainStats. Such an instance is never published, and its counters exist
+	// nowhere else once it is dropped.
+	orphanStats []model.Stats
 
 	// Carries the protocol registries. Built once in NewCore and never
 	// reassigned, so it needs no lock.
@@ -67,6 +76,13 @@ func (c *Core) running() (*Box, error) {
 // Start builds a box from the config and publishes it. The build and the start
 // run outside the lock -- they bind listeners and take seconds -- and only the
 // publish is locked, so a half-built box is never visible.
+//
+// The box is published ahead of the final stage of its start rather than at
+// the very end. By that stage the inbounds already accept clients, and the
+// stage may block on a remote host with no upper bound. An unpublished box
+// looks like a stopped core to the stats job, the expiry job and every save,
+// so during that wait clients would go uncharged, outlive their quota and
+// expiry, and stay in the core after being deleted.
 func (c *Core) Start(sbConfig []byte) error {
 	var opt option.Options
 	// Returned, not just logged: an empty option set starts a box with zero
@@ -75,24 +91,117 @@ func (c *Core) Start(sbConfig []byte) error {
 		return common.NewErrorf("unmarshal config: %v", err)
 	}
 
+	// A fresh copy of the service registry per box, as sing-box's run command
+	// makes. NewBox registers its parts there, the optional ones (certificate
+	// store, NTP time, cache file) only when the config enables them; in c.ctx
+	// itself they reached every later box, and a deleted CA was still trusted.
+	//
+	// The start gets a context of its own, for CancelStart. Some of what a
+	// box starts waits on a remote host as long as that host lets it: a
+	// rule-set download has no timeout but this context.
+	ctx, cancel := context.WithCancelCause(service.ExtendContext(c.ctx))
 	instance, err := NewBox(Options{
-		Context: c.ctx,
+		Context: ctx,
 		Options: opt,
 	})
 	if err != nil {
+		cancel(err)
 		return err
 	}
+	c.mu.Lock()
+	c.starting, c.cancelStart = instance, cancel
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		if c.starting == instance {
+			c.starting, c.cancelStart = nil, nil
+		}
+		c.mu.Unlock()
+	}()
 
-	if err = instance.Start(); err != nil {
+	if err = instance.start(); err != nil {
 		_ = instance.Close()
-		return err
+		// Failing is not the same as having served nobody. Inbounds come up in
+		// sequence and each one proxies from the moment it listens, so when a
+		// later one gives up -- on an ACME certificate that never arrives, for
+		// instance -- the earlier ones have carried client traffic already.
+		// Their counters are saved here; otherwise those bytes are billed to no
+		// one, again on every retry of the watchdog.
+		orphan := *instance.SessionTracker().GetStats()
+		c.mu.Lock()
+		c.orphanStats = append(c.orphanStats, orphan...)
+		c.mu.Unlock()
+		return startError(ctx, err)
 	}
 
 	c.mu.Lock()
 	c.instance = instance
 	c.isRunning = true
 	c.mu.Unlock()
+
+	if err = instance.finishStart(); err != nil {
+		// The box is visible by now, so it goes the way of a stopped one:
+		// taken back under the lock first, closed afterwards. What it counted
+		// since the last stats run is kept, as for a start that failed sooner.
+		_ = c.Stop()
+		orphan := *instance.SessionTracker().GetStats()
+		c.mu.Lock()
+		c.orphanStats = append(c.orphanStats, orphan...)
+		c.mu.Unlock()
+		return startError(ctx, err)
+	}
 	return nil
+}
+
+// errStartCancelled is the cause CancelStart gives.
+var errStartCancelled = common.NewError("core start cancelled")
+
+// startError names the cancellation, when there was one, as the reason a
+// start failed.
+func startError(ctx context.Context, err error) error {
+	if cause := context.Cause(ctx); cause != nil {
+		return common.NewErrorf("%v: %v", cause, err)
+	}
+	return err
+}
+
+// CancelStart ends a start that is under way, and does nothing otherwise. A
+// start can wait on a remote host for as long as that host keeps silent, and
+// meanwhile holds the panel's lifecycle lock: a stop, a restart, maintenance
+// and a config save would all wait behind it, and the panel could not even
+// exit. Those cancel it first. The box's connections are closed as well,
+// because not everything started heeds the context: the Clash dashboard
+// download does not.
+func (c *Core) CancelStart() {
+	if c == nil {
+		return
+	}
+	c.mu.RLock()
+	instance, cancel := c.starting, c.cancelStart
+	c.mu.RUnlock()
+	if cancel == nil {
+		return
+	}
+	cancel(errStartCancelled)
+	instance.connection.CloseAll()
+}
+
+// DrainStats hands out everything counted since it was last called, both by
+// the running instance and by instances that served clients from some inbounds
+// before their start failed. Like SessionTracker.GetStats it resets what it
+// reads, so the rows belong to the caller from then on. The core need not be
+// running: the leftovers of a failed start are owed precisely while it is down.
+func (c *Core) DrainStats() []model.Stats {
+	c.mu.Lock()
+	stats := c.orphanStats
+	c.orphanStats = nil
+	instance := c.instance
+	c.mu.Unlock()
+
+	if instance != nil && instance.SessionTracker() != nil {
+		stats = append(stats, *instance.SessionTracker().GetStats()...)
+	}
+	return stats
 }
 
 // Stop detaches the instance under the lock and closes it outside, since

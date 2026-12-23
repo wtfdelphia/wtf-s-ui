@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"encoding/json"
+	"slices"
 	"strings"
 	"time"
 
@@ -47,8 +48,9 @@ func (s *ClientService) GetAll() (*[]model.Client, error) {
 	return &clients, nil
 }
 
-// validateClientName rejects empty names and globally duplicate names,
-// then stores the trimmed name back on the client.
+// validateClientName rejects empty names, globally duplicate names and a
+// rename away from a name that a rule's auth_user still selects alone, then
+// stores the trimmed name back on the client.
 func (s *ClientService) validateClientName(tx *gorm.DB, client *model.Client) error {
 	name := strings.TrimSpace(client.Name)
 	if name == "" {
@@ -64,6 +66,17 @@ func (s *ClientService) validateClientName(tx *gorm.DB, client *model.Client) er
 	}
 	if count > 0 {
 		return common.NewErrorf("client name %q is already in use", name)
+	}
+	if client.Id != 0 {
+		// The core knows a client's connections by this name: it is their auth_user.
+		var oldName string
+		err := tx.Model(model.Client{}).Select("name").Where("id = ?", client.Id).Find(&oldName).Error
+		if err != nil {
+			return err
+		}
+		if err = checkRuleSelectors(tx, "client", "auth_user", oldName, name); err != nil {
+			return err
+		}
 	}
 	client.Name = name
 	return nil
@@ -256,9 +269,13 @@ func (s *ClientService) preserveServerOwnedFields(tx *gorm.DB, client *model.Cli
 	client.TotalDown = existing.TotalDown
 }
 
-// clientNameJSON encodes a client name for the changes log. Built by string
-// concatenation, a name with a quote or backslash produced unreadable JSON --
-// cmd/migration/1_1.go already repairs the previous generation of this bug.
+func linkRemark(prefix bool, remark string) string {
+	if !prefix {
+		return ""
+	}
+	return remark
+}
+
 func clientNameJSON(name string) json.RawMessage {
 	encoded, err := json.Marshal(name)
 	if err != nil {
@@ -269,6 +286,7 @@ func clientNameJSON(name string) json.RawMessage {
 }
 
 func (s *ClientService) updateLinksWithFixedInbounds(tx *gorm.DB, clients []*model.Client, hostname string) error {
+	remarkPrefix := (&SettingService{}).SubRemarkPrefix(tx)
 	clientInboundIds := make([][]uint, len(clients))
 	var allIds []uint
 	for i, client := range clients {
@@ -305,7 +323,7 @@ func (s *ClientService) updateLinksWithFixedInbounds(tx *gorm.DB, clients []*mod
 			if !ok {
 				continue
 			}
-			newLinks := util.LinkGenerator(client.Config, inbound, hostname, client.Remark)
+			newLinks := util.LinkGenerator(client.Config, inbound, hostname, linkRemark(remarkPrefix, client.Remark))
 			for _, newLink := range newLinks {
 				newClientLinks = append(newClientLinks, map[string]string{
 					"remark": inbound.Tag,
@@ -332,6 +350,7 @@ func (s *ClientService) updateLinksWithFixedInbounds(tx *gorm.DB, clients []*mod
 }
 
 func (s *ClientService) UpdateClientsOnInboundAdd(tx *gorm.DB, initIds string, inboundId uint, hostname string) error {
+	remarkPrefix := (&SettingService{}).SubRemarkPrefix(tx)
 	clientIds := strings.Split(initIds, ",")
 	var clients []model.Client
 	err := tx.Model(model.Client{}).Where("id in ?", clientIds).Find(&clients).Error
@@ -355,7 +374,7 @@ func (s *ClientService) UpdateClientsOnInboundAdd(tx *gorm.DB, initIds string, i
 		// Add links
 		var clientLinks, newClientLinks []map[string]string
 		json.Unmarshal(client.Links, &clientLinks)
-		newLinks := util.LinkGenerator(client.Config, &inbound, hostname, client.Remark)
+		newLinks := util.LinkGenerator(client.Config, &inbound, hostname, linkRemark(remarkPrefix, client.Remark))
 		for _, newLink := range newLinks {
 			newClientLinks = append(newClientLinks, map[string]string{
 				"remark": inbound.Tag,
@@ -383,7 +402,7 @@ func (s *ClientService) UpdateClientsOnInboundAdd(tx *gorm.DB, initIds string, i
 
 func (s *ClientService) UpdateClientsOnInboundDelete(tx *gorm.DB, id uint, tag string) error {
 	var clientIds []uint
-	err := tx.Raw("SELECT clients.id FROM clients, json_each(clients.inbounds) AS je WHERE je.value = ?", id).Scan(&clientIds).Error
+	err := tx.Raw("SELECT clients.id FROM clients, json_each(CAST(clients.inbounds AS TEXT)) AS je WHERE je.value = ?", id).Scan(&clientIds).Error
 	if err != nil {
 		return err
 	}
@@ -438,10 +457,11 @@ func (s *ClientService) UpdateClientsOnInboundDelete(tx *gorm.DB, id uint, tag s
 }
 
 func (s *ClientService) UpdateLinksByInboundChange(tx *gorm.DB, inbounds *[]model.Inbound, hostname string, oldTag string) error {
+	remarkPrefix := (&SettingService{}).SubRemarkPrefix(tx)
 	var err error
 	for _, inbound := range *inbounds {
 		var clientIds []uint
-		err = tx.Raw("SELECT clients.id FROM clients, json_each(clients.inbounds) AS je WHERE je.value = ?", inbound.Id).Scan(&clientIds).Error
+		err = tx.Raw("SELECT clients.id FROM clients, json_each(CAST(clients.inbounds AS TEXT)) AS je WHERE je.value = ?", inbound.Id).Scan(&clientIds).Error
 		if err != nil {
 			return err
 		}
@@ -456,7 +476,7 @@ func (s *ClientService) UpdateLinksByInboundChange(tx *gorm.DB, inbounds *[]mode
 		for _, client := range clients {
 			var clientLinks, newClientLinks []map[string]string
 			json.Unmarshal(client.Links, &clientLinks)
-			newLinks := util.LinkGenerator(client.Config, &inbound, hostname, client.Remark)
+			newLinks := util.LinkGenerator(client.Config, &inbound, hostname, linkRemark(remarkPrefix, client.Remark))
 			for _, newLink := range newLinks {
 				newClientLinks = append(newClientLinks, map[string]string{
 					"remark": inbound.Tag,
@@ -483,12 +503,18 @@ func (s *ClientService) UpdateLinksByInboundChange(tx *gorm.DB, inbounds *[]mode
 	return nil
 }
 
-func (s *ClientService) DepleteClients() ([]uint, error) {
-	var err error
+// Rows per statement for the deplete job. SQLite binds at most 32766 variables
+// in one statement; at 21 per client and 5 per change these stay far below it,
+// so a run with thousands of clients due at once commits instead of failing.
+const (
+	clientSaveBatch    = 500
+	changesInsertBatch = 1000
+)
+
+func (s *ClientService) DepleteClients() (inboundIds []uint, err error) {
 	var clients []model.Client
 	var changes []model.Changes
 	var users []string
-	var inboundIds []uint
 
 	dt := time.Now().Unix()
 	db := database.GetDB()
@@ -496,7 +522,11 @@ func (s *ClientService) DepleteClients() ([]uint, error) {
 	tx := db.Begin()
 	defer func() {
 		if err == nil {
-			tx.Commit()
+			// The results carry names so that a failed commit can be returned
+			if err = tx.Commit().Error; err != nil {
+				inboundIds = nil
+				return
+			}
 			if err1 := db.Exec("PRAGMA wal_checkpoint(FULL)").Error; err1 != nil {
 				logger.Error("Error checkpointing WAL: ", err1.Error())
 			}
@@ -539,7 +569,7 @@ func (s *ClientService) DepleteClients() ([]uint, error) {
 		if err != nil {
 			return nil, err
 		}
-		err = tx.Model(model.Changes{}).Create(&changes).Error
+		err = recordChanges(tx, changes...)
 		if err != nil {
 			return nil, err
 		}
@@ -601,11 +631,20 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
 	}
 	for _, client := range resetClients {
 		client.NextReset = dt + (int64(client.ResetDays) * 86400)
+		// Must be asked while Up and Down still hold the usage of the period.
+		reenable := resetReenables(client, dt)
 		client.TotalUp += client.Up
 		client.TotalDown += client.Down
 		client.Up = 0
 		client.Down = 0
-		if !client.Enable {
+		changes = append(changes, model.Changes{
+			DateTime: dt,
+			Actor:    "ResetJob",
+			Key:      "clients",
+			Action:   "reset",
+			Obj:      clientNameJSON(client.Name),
+		})
+		if reenable {
 			client.Enable = true
 			var clientInboundIds []uint
 			json.Unmarshal(client.Inbounds, &clientInboundIds)
@@ -615,8 +654,8 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
 	allClients = append(allClients, resetClients...)
 
 	// Save clients
-	if len(allClients) > 0 {
-		err = tx.Save(allClients).Error
+	for chunk := range slices.Chunk(allClients, clientSaveBatch) {
+		err = tx.Save(chunk).Error
 		if err != nil {
 			return nil, err
 		}
@@ -624,7 +663,7 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
 
 	// Save changes
 	if len(changes) > 0 {
-		err = tx.Model(model.Changes{}).Create(&changes).Error
+		err = recordChanges(tx, changes...)
 		if err != nil {
 			return nil, err
 		}
@@ -633,41 +672,76 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
 	return inboundIds, nil
 }
 
+// resetReenables tells whether resetting a client's traffic should also switch
+// it back on. A client can be disabled for three reasons: it used up its
+// volume, it passed its expiry, or the operator turned it off. Zeroing the
+// counters removes only the first reason, so the answer is yes only for a
+// disabled client that is over its volume and has not expired. The limits are
+// the ones DepleteClients applies. resetReenablesSQL states the same test for
+// a bulk query.
+func resetReenables(client *model.Client, dt int64) bool {
+	return !client.Enable && client.Volume > 0 && client.Up+client.Down > client.Volume &&
+		!(client.Expiry > 0 && client.Expiry < dt)
+}
+
+const resetReenablesSQL = "enable = false AND volume > 0 AND up + down > volume AND NOT (expiry > 0 AND expiry < ?)"
+
 // ResetAllClientsTraffic zeroes up/down for every client (accumulating into the
-// total counters) and re-enables all of them, in a single bulk update. Used by
-// the global periodic traffic reset; the caller restarts the core afterwards so
-// re-enabled clients take effect.
-func (s *ClientService) ResetAllClientsTraffic() error {
+// total counters) and, in the same bulk update, re-enables the clients that
+// were disabled because they exceeded their volume. Clients the operator
+// turned off and expired clients are left disabled. Used by the global periodic
+// traffic reset. Returns the inbounds of the clients it re-enabled, whose users
+// the caller updates in the running core.
+func (s *ClientService) ResetAllClientsTraffic() ([]uint, error) {
 	db := database.GetDB()
 	dt := time.Now().Unix()
+	var inboundIds []uint
 
-	result := db.Model(model.Client{}).
-		Where("(up + down) > 0 OR enable = false").
-		UpdateColumns(map[string]interface{}{
-			"total_up":   gorm.Expr("total_up + up"),
-			"total_down": gorm.Expr("total_down + down"),
-			"up":         0,
-			"down":       0,
-			"enable":     true,
-		})
-	if result.Error != nil {
-		return result.Error
-	}
-
-	if result.RowsAffected > 0 {
-		if err := db.Create(&model.Changes{
-			DateTime: dt,
-			Actor:    "ResetTrafficJob",
-			Key:      "clients",
-			Action:   "reset",
-			Obj:      json.RawMessage("\"all\""),
-		}).Error; err != nil {
+	err := db.Transaction(func(tx *gorm.DB) error {
+		var reenabled []model.Client
+		if err := tx.Model(model.Client{}).Select("inbounds").Where(resetReenablesSQL, dt).Find(&reenabled).Error; err != nil {
 			return err
 		}
-		LastUpdate = dt
-	}
+		for _, client := range reenabled {
+			var userInbounds []uint
+			json.Unmarshal(client.Inbounds, &userInbounds)
+			inboundIds = common.UnionUintArray(inboundIds, userInbounds)
+		}
 
-	return nil
+		// Every client to re-enable is over its volume and therefore has
+		// traffic, so this condition covers it. The CASE is evaluated against
+		// the counters the row held before this statement cleared them.
+		result := tx.Model(model.Client{}).
+			Where("(up + down) > 0").
+			UpdateColumns(map[string]interface{}{
+				"total_up":   gorm.Expr("total_up + up"),
+				"total_down": gorm.Expr("total_down + down"),
+				"up":         0,
+				"down":       0,
+				"enable":     gorm.Expr("CASE WHEN "+resetReenablesSQL+" THEN true ELSE enable END", dt),
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+
+		if result.RowsAffected > 0 {
+			if err := recordChanges(tx, model.Changes{
+				DateTime: dt,
+				Actor:    "ResetTrafficJob",
+				Key:      "clients",
+				Action:   "reset",
+				Obj:      json.RawMessage("\"all\""),
+			}); err != nil {
+				return err
+			}
+			LastUpdate = dt
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return inboundIds, nil
 }
 
 func setConfigIdentity(client *model.Client) error {
@@ -702,8 +776,22 @@ func (s *ClientService) findInboundsChanges(tx *gorm.DB, client *model.Client, f
 		return nil, err
 	}
 	if fillOmitted {
+		// These are the columns GetAll leaves out of the client list. A bulk edit
+		// posts list rows back, so any of them not restored here is saved as zero.
 		client.Links = oldClient.Links
 		client.Config = oldClient.Config
+		client.DelayStart = oldClient.DelayStart
+		client.AutoReset = oldClient.AutoReset
+		client.ResetDays = oldClient.ResetDays
+		client.NextReset = oldClient.NextReset
+		// The list also goes stale: zero counters are no reset request here, and
+		// an expiry the one-minute job has set since must not be lost. The bulk
+		// dialog can move an expiry but not remove one.
+		client.Up = oldClient.Up
+		client.Down = oldClient.Down
+		if client.Expiry == 0 {
+			client.Expiry = oldClient.Expiry
+		}
 	}
 	err = json.Unmarshal(oldClient.Inbounds, &oldInboundIds)
 	if err != nil {

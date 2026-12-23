@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/alireza0/s-ui/config"
@@ -16,7 +17,9 @@ import (
 	"github.com/alireza0/s-ui/service"
 	"github.com/alireza0/s-ui/util/common"
 
+	"github.com/gin-contrib/gzip"
 	"github.com/gin-gonic/gin"
+	"golang.org/x/net/http/httpguts"
 )
 
 type Server struct {
@@ -36,7 +39,7 @@ func NewServer() *Server {
 	}
 }
 
-func (s *Server) initRouter() (*gin.Engine, error) {
+func (s *Server) initRouter() (http.Handler, error) {
 	if config.IsDebug() {
 		gin.SetMode(gin.DebugMode)
 	} else {
@@ -46,6 +49,12 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 	}
 
 	engine := gin.Default()
+	engine.Use(middleware.BufferResponse, gzip.Gzip(gzip.DefaultCompression))
+
+	customHeadersStr, err := s.SettingService.GetSubCustomHeaders()
+	if err != nil {
+		return nil, err
+	}
 
 	subPath, err := s.SettingService.GetSubPath()
 	if err != nil {
@@ -57,14 +66,42 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 		return nil, err
 	}
 
+	g := engine.Group(subPath)
+	NewSubHandler(g, parseCustomHeaders(customHeadersStr)...)
+
 	if subDomain != "" {
-		engine.Use(middleware.DomainValidator(subDomain))
+		// Wrapped around the engine rather than added with engine.Use:
+		// gin answers some requests without running any middleware.
+		return middleware.DomainValidator(subDomain, engine), nil
 	}
 
-	g := engine.Group(subPath)
-	NewSubHandler(g)
-
 	return engine, nil
+}
+
+type customHeader struct {
+	key   string
+	value string
+}
+
+func parseCustomHeaders(raw string) []customHeader {
+	var headers []customHeader
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") {
+			continue
+		}
+		key, value, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		value = strings.TrimSpace(value)
+		if value == "" || !httpguts.ValidHeaderFieldName(key) || !httpguts.ValidHeaderFieldValue(value) {
+			continue
+		}
+		headers = append(headers, customHeader{key: key, value: value})
+	}
+	return headers
 }
 
 func (s *Server) Start() (err error) {
@@ -156,6 +193,11 @@ func (s *Server) Stop() error {
 		err = s.httpServer.Shutdown(shutdownCtx)
 		cancelShutdown()
 		if err != nil {
+			// Shutdown only stops waiting at its deadline; connections with a
+			// request in progress stay open. Close them here, or such a request
+			// keeps running in the old handlers after an in-process restart,
+			// with the settings this server was started with.
+			_ = s.httpServer.Close()
 			s.cancel()
 			if s.listener != nil {
 				_ = s.listener.Close()

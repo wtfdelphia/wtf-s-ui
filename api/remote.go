@@ -16,29 +16,40 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// Actions that always run on the central panel itself, never proxied to a
-// remote: the server registry, authentication and token management.
-var remoteLocalOnly = map[string]bool{
-	"servers":     true,
-	"testServer":  true,
-	"login":       true,
-	"logout":      true,
-	"tokens":      true,
-	"addToken":    true,
-	"deleteToken": true,
-	"changePass":  true,
+// remoteProxyAllowed is the whitelist of actions the central panel may
+// proxy to a remote server's APIv2 (rules 4.4.2/D6). Everything not listed
+// runs locally, so an action upstream adds later is safe by default instead
+// of silently becoming remotely executable. Deliberately local-only:
+// servers/testServer (the registry is a central-panel concept),
+// login/logout/changePass/tokens/addToken/deleteToken (auth and token
+// management), importdb/getdb (whole-database transfer),
+// closeSessions/sessions (who is signed in to the remote),
+// maintenance, and update/checkUpdate (not in the APIv2 route table; a
+// remote must never be upgraded from the central panel). restartApp is
+// explicitly allowed: restarting a managed node from the centre is a
+// decided feature (D6).
+var remoteProxyAllowed = map[string]bool{
+	// reads
+	"load": true, "inbounds": true, "outbounds": true, "endpoints": true,
+	"services": true, "tls": true, "clients": true, "config": true,
+	"users": true, "settings": true, "stats": true, "status": true,
+	"onlines": true, "logs": true, "changes": true, "keypairs": true,
+	// writes / operations
+	"save": true, "restartApp": true, "restartSb": true,
+	"resetTraffic": true, "linkConvert": true, "subConvert": true,
+	"delChanges": true, "getCertPing": true, "checkOutbound": true,
 }
 
 // remoteMiddleware forwards a request to a remote server's APIv2 (token auth)
 // when it carries an X-Remote-Server header, so the central panel can manage
-// other s-ui instances with the same UI. Local-only actions are never proxied.
+// other s-ui instances with the same UI. Only whitelisted actions are proxied.
 func (a *ApiService) remoteMiddleware(c *gin.Context) {
 	serverId := c.GetHeader("X-Remote-Server")
 	if serverId == "" {
 		return
 	}
 	action := path.Base(c.Request.URL.Path)
-	if remoteLocalOnly[action] {
+	if !remoteProxyAllowed[action] {
 		return
 	}
 	// The server registry is a central-panel concept, but its writes go through

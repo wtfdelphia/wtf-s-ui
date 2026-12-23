@@ -12,7 +12,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/alireza0/s-ui/config"
 	"github.com/alireza0/s-ui/logger"
 )
 
@@ -38,13 +37,6 @@ func (s *PanelService) RestartPanel(delay time.Duration) error {
 	return nil
 }
 
-// PanelUpdateInfo 是面板版本检查的结果。
-type PanelUpdateInfo struct {
-	CurrentVersion  string `json:"currentVersion"`
-	LatestVersion   string `json:"latestVersion"`
-	UpdateAvailable bool   `json:"updateAvailable"`
-}
-
 const (
 	// s-ui 没有独立的 update.sh,升级就是重跑 install.sh。这样做是安全的:
 	// 脚本里只有在 /usr/local/s-ui/db/s-ui.db 不存在时才生成随机账号密码和端口,
@@ -55,20 +47,6 @@ const (
 	panelLatestReleaseURL = "https://github.com/wtfdelphia/wtf-s-ui/releases/latest"
 	maxPanelUpdaterBytes  = 2 << 20
 )
-
-// GetUpdateInfo 查 GitHub 上的最新 release,和本机版本比较。
-func (s *PanelService) GetUpdateInfo() (*PanelUpdateInfo, error) {
-	latest, err := fetchLatestPanelVersion()
-	if err != nil {
-		return nil, err
-	}
-	current := config.GetVersion()
-	return &PanelUpdateInfo{
-		CurrentVersion:  current,
-		LatestVersion:   latest,
-		UpdateAvailable: isNewerVersion(latest, current),
-	}, nil
-}
 
 // StartUpdate 在当前请求之外把更新跑起来。
 //
@@ -223,7 +201,7 @@ func isNewerVersion(latest, current string) bool {
 	lMain, lQs, lOk := parseSuiVersion(latest)
 	cMain, cQs, cOk := parseSuiVersion(current)
 	if !lOk || !cOk {
-		return normalizeVersionTag(latest) != normalizeVersionTag(current)
+		return false
 	}
 	for i := range lMain {
 		if lMain[i] != cMain[i] {
@@ -243,8 +221,10 @@ func parseSuiVersion(version string) ([3]int, int, bool) {
 			qs = n
 		}
 		v = v[:idx]
-	} else if idx := strings.IndexAny(v, "-+"); idx >= 0 {
-		v = v[:idx]
+	} else if strings.ContainsAny(v, "-+") {
+		// Only the -qsN suffix is a fork version; anything else (beta,
+		// build metadata) is not a release this panel updates to.
+		return main, 0, false
 	}
 	parts := strings.Split(v, ".")
 	if len(parts) != 3 {

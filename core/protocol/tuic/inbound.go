@@ -5,6 +5,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/alireza0/s-ui/core/quicgrace"
 	"github.com/alireza0/s-ui/core/usersession"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -36,12 +37,12 @@ type Inbound struct {
 	logger    log.ContextLogger
 	listener  *listener.Listener
 	tlsConfig tls.ServerConfig
-	server    *tuic.Service[string]
+	server    *tuic.Service[usersession.Login]
 	sessions  *usersession.Registry
+	quic      *quicgrace.Sessions
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TUICInboundOptions) (adapter.Inbound, error) {
-	options.UDPFragmentDefault = true
 	if options.TLS == nil || !options.TLS.Enabled {
 		return nil, C.ErrTLSRequired
 	}
@@ -59,6 +60,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 			Listen:  options.ListenOptions,
 		}),
 		tlsConfig: tlsConfig,
+		quic:      quicgrace.NewSessions(),
 	}
 	var udpTimeout time.Duration
 	if options.UDPTimeout != 0 {
@@ -66,10 +68,11 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	} else {
 		udpTimeout = C.UDPTimeout
 	}
-	service, err := tuic.NewService[string](tuic.ServiceOptions{
-		Context:   ctx,
-		Logger:    logger,
-		TLSConfig: tlsConfig,
+	service, err := tuic.NewService[usersession.Login](tuic.ServiceOptions{
+		Context: ctx,
+		Logger:  logger,
+		// quicgrace: see hysteria2 (qtls.Listen's defaults).
+		TLSConfig: quicgrace.Wrap(tlsConfig, quicgrace.Options{Sessions: inbound.quic}),
 		QUICOptions: qtls.QUICOptions{
 			IdleTimeout:             options.IdleTimeout.Build(),
 			KeepAlivePeriod:         options.KeepAlivePeriod.Build(),
@@ -89,7 +92,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if err != nil {
 		return nil, err
 	}
-	var userList []string
+	var userList []usersession.Login
 	var userUUIDList [][16]byte
 	var userPasswordList []string
 	for index, user := range options.Users {
@@ -100,18 +103,20 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		if err != nil {
 			return nil, E.Cause(err, "invalid uuid for user ", index)
 		}
-		userList = append(userList, user.Name)
+		userList = append(userList, usersession.Login{User: user.Name, Credential: userUUID.String() + ":" + user.Password})
 		userUUIDList = append(userUUIDList, userUUID)
 		userPasswordList = append(userPasswordList, user.Password)
 	}
 	service.UpdateUsers(userList, userUUIDList, userPasswordList)
 	inbound.sessions = usersession.NewRegistry()
+	inbound.sessions.SetLogins(userList)
 	inbound.server = service
 	return inbound, nil
 }
 
 func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	if !h.sessions.Allowed(source.String()) {
+	session, closer, found := h.quic.Lookup(source)
+	if !found || !h.sessions.Allowed(session) {
 		usersession.Reject(conn, onClose)
 		return
 	}
@@ -126,18 +131,25 @@ func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.S
 	metadata.Source = source
 	metadata.Destination = destination
 	h.logger.InfoContext(ctx, "inbound connection from ", metadata.Source)
-	if userName, _ := auth.UserFromContext[string](ctx); userName != "" {
+	login, _ := auth.UserFromContext[usersession.Login](ctx)
+	if userName := login.User; userName != "" {
 		metadata.User = userName
-		h.sessions.Bind(userName, source.String())
+		h.sessions.Bind(userName, session)
+		h.sessions.Track(session, closer)
 		h.logger.InfoContext(ctx, "[", userName, "] inbound connection to ", metadata.Destination)
 	} else {
 		h.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
+	}
+	if !h.sessions.Current(login) {
+		usersession.Reject(conn, onClose)
+		return
 	}
 	h.router.RouteConnectionEx(ctx, conn, metadata, onClose)
 }
 
 func (h *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	if !h.sessions.Allowed(source.String()) {
+	session, closer, found := h.quic.Lookup(source)
+	if !found || !h.sessions.Allowed(session) {
 		usersession.Reject(conn, onClose)
 		return
 	}
@@ -152,17 +164,23 @@ func (h *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, 
 	metadata.Source = source
 	metadata.Destination = destination
 	h.logger.InfoContext(ctx, "inbound packet connection from ", metadata.Source)
-	if userName, _ := auth.UserFromContext[string](ctx); userName != "" {
+	login, _ := auth.UserFromContext[usersession.Login](ctx)
+	if userName := login.User; userName != "" {
 		metadata.User = userName
-		h.sessions.Bind(userName, source.String())
+		h.sessions.Bind(userName, session)
+		h.sessions.Track(session, closer)
 		h.logger.InfoContext(ctx, "[", userName, "] inbound packet connection to ", metadata.Destination)
 	} else {
 		h.logger.InfoContext(ctx, "inbound packet connection to ", metadata.Destination)
 	}
+	if !h.sessions.Current(login) {
+		usersession.Reject(conn, onClose)
+		return
+	}
 	h.router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
 }
 
-func (h *Inbound) Start(stage adapter.StartStage) error {
+func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStart {
 		return nil
 	}
@@ -171,18 +189,17 @@ func (h *Inbound) Start(stage adapter.StartStage) error {
 		if err != nil {
 			return err
 		}
+		scope.Add(h.tlsConfig.Close)
 	}
 	packetConn, err := h.listener.ListenUDP()
 	if err != nil {
 		return err
 	}
-	return h.server.Start(packetConn)
-}
-
-func (h *Inbound) Close() error {
-	return common.Close(
-		h.listener,
-		h.tlsConfig,
-		common.PtrOrNil(h.server),
-	)
+	scope.Add(h.listener.Close)
+	err = h.server.Start(packetConn)
+	if err != nil {
+		return err
+	}
+	scope.Add(h.server.Close)
+	return nil
 }
