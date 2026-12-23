@@ -1,0 +1,17 @@
+{
+  "repo_kind": "backend",
+  "base": "7cfb1a7",
+  "base_full": "7cfb1a730aa5156b62a156706b95b25ee187dd2b",
+  "up_ref": "up/main",
+  "up_sha": "dbc700ebcc46d7cc028d2eb564b49cda3f3e67a9",
+  "cloud_ref": "v1.7.0",
+  "cloud_sha": "0ff57e83a41c1669898c59f012291188965f5a71",
+  "patch3_target": "0ff57e83a41c1669898c59f012291188965f5a71",
+  "frontend_repo": "wtfdelphia/wtf-s-ui-frontend",
+  "frontend_branch": "dev-custom",
+  "frontend_sha": "8725fc573ab5bb6ec8e3dec34d9c49fdb486b9d6",
+  "generated_at": "2026-12-23T14:40:16.526383+08:00",
+  "verified": true,
+  "dev_custom_sha": "a560ca7d515026124827971f528227e8704af3a6",
+  "notes": "03 applied onto v1.7.0 (0ff57e8) reproduces dev-custom tree (frontend gitlink 8725fc5 included). 2026-12-23 refresh after merging upstream v1.7.0 (frontend first, PR merge commits; dev-custom advances by merge, not rebase): 02 re-exported base->v1.7.0, 03 re-exported v1.7.0->dev-custom, 01 unchanged (up/main still dbc700e). cloud_ref is the target release tag name. Previous patch set preserved by tag dev-patch-20261223-v170. Rules doc in docs/ with deployment sections stripped (D4)."
+}
