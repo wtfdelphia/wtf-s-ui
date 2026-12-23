@@ -73,6 +73,50 @@ func (c *Core) running() (*Box, error) {
 	return c.instance, nil
 }
 
+// CheckOptions reads a config the way Start does, and builds nothing. It
+// catches what sing-box refuses to parse -- an unknown key, a wrong type, an
+// action it does not have -- but not a tag that names nothing.
+func (c *Core) CheckOptions(sbConfig []byte) error {
+	var opt option.Options
+	return opt.UnmarshalJSONContext(c.ctx, sbConfig)
+}
+
+// CheckConfig builds everything the config describes and starts none of it. It
+// finds what CheckOptions cannot: a tag that names nothing, wherever it is, and
+// a part that cannot be made without another. Nothing is dialled or listened on.
+func (c *Core) CheckConfig(sbConfig []byte) error {
+	var opt option.Options
+	if err := opt.UnmarshalJSONContext(c.ctx, sbConfig); err != nil {
+		return common.NewErrorf("unmarshal config: %v", err)
+	}
+	ctx, cancel := context.WithCancel(service.ExtendContext(c.ctx))
+	defer cancel()
+	box, err := NewBox(Options{Context: ctx, Options: opt})
+	if err != nil {
+		return err
+	}
+	err = checkReferences(box, opt, sbConfig)
+	releaseEndpoints(ctx, box.endpoint, box.logger)
+	_ = box.Close()
+	return err
+}
+
+// PrepareRouting starts the route rules, rule-sets and DNS section of sbConfig
+// beside those the running core uses (see routing.go). The rest of sbConfig has
+// to be what the core runs with. The core is not changed until the result is
+// applied.
+func (c *Core) PrepareRouting(sbConfig []byte) (*PreparedRouting, error) {
+	box, err := c.running()
+	if err != nil {
+		return nil, err
+	}
+	var opt option.Options
+	if err := opt.UnmarshalJSONContext(c.ctx, sbConfig); err != nil {
+		return nil, common.NewErrorf("unmarshal config: %v", err)
+	}
+	return box.PrepareRouting(opt)
+}
+
 // Start builds a box from the config and publishes it. The build and the start
 // run outside the lock -- they bind listeners and take seconds -- and only the
 // publish is locked, so a half-built box is never visible.

@@ -33,6 +33,7 @@ var remoteProxyAllowed = map[string]bool{
 	"load": true, "inbounds": true, "outbounds": true, "endpoints": true,
 	"services": true, "tls": true, "clients": true, "config": true,
 	"users": true, "settings": true, "stats": true, "status": true,
+	"rules": true, "dnsservers": true, "dnsrules": true,
 	"onlines": true, "logs": true, "changes": true, "keypairs": true,
 	// writes / operations
 	"save": true, "restartApp": true, "restartSb": true,

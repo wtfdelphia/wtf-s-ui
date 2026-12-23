@@ -515,6 +515,7 @@ func (s *ClientService) DepleteClients() (inboundIds []uint, err error) {
 	var clients []model.Client
 	var changes []model.Changes
 	var users []string
+	changed := false
 
 	dt := time.Now().Unix()
 	db := database.GetDB()
@@ -527,6 +528,9 @@ func (s *ClientService) DepleteClients() (inboundIds []uint, err error) {
 				inboundIds = nil
 				return
 			}
+			if changed {
+				MarkUpdated()
+			}
 			if err1 := db.Exec("PRAGMA wal_checkpoint(FULL)").Error; err1 != nil {
 				logger.Error("Error checkpointing WAL: ", err1.Error())
 			}
@@ -536,7 +540,7 @@ func (s *ClientService) DepleteClients() (inboundIds []uint, err error) {
 	}()
 
 	// Reset clients
-	inboundIds, err = s.ResetClients(tx, dt)
+	inboundIds, changed, err = s.ResetClients(tx, dt)
 	if err != nil {
 		return nil, err
 	}
@@ -573,22 +577,22 @@ func (s *ClientService) DepleteClients() (inboundIds []uint, err error) {
 		if err != nil {
 			return nil, err
 		}
-		LastUpdate = dt
+		changed = true
 	}
 
 	return inboundIds, nil
 }
 
-func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
-	var err error
+// ResetClients does the resets that are due, and tells whether there were any:
+// the caller marks the change once it is committed.
+func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) (inboundIds []uint, changed bool, err error) {
 	var resetClients, allClients []*model.Client
 	var changes []model.Changes
-	var inboundIds []uint
 	// Set delay start without periodic reset
 	err = tx.Model(model.Client{}).
 		Where("enable = true AND delay_start = true AND auto_reset = false AND (Up + Down) > 0").Find(&resetClients).Error
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	for _, client := range resetClients {
 		client.Expiry = dt + (int64(client.ResetDays) * 86400)
@@ -607,7 +611,7 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
 	err = tx.Model(model.Client{}).
 		Where("enable = true AND delay_start = true AND auto_reset = true AND (Up + Down) > 0").Find(&resetClients).Error
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	for _, client := range resetClients {
 		client.NextReset = dt + (int64(client.ResetDays) * 86400)
@@ -627,7 +631,7 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
 	err = tx.Model(model.Client{}).
 		Where("delay_start = false AND auto_reset = true AND reset_days > 0 AND next_reset < ?", dt).Find(&resetClients).Error
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	for _, client := range resetClients {
 		client.NextReset = dt + (int64(client.ResetDays) * 86400)
@@ -657,7 +661,7 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
 	for chunk := range slices.Chunk(allClients, clientSaveBatch) {
 		err = tx.Save(chunk).Error
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
 
@@ -665,11 +669,10 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
 	if len(changes) > 0 {
 		err = recordChanges(tx, changes...)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		LastUpdate = dt
 	}
-	return inboundIds, nil
+	return inboundIds, len(changes) > 0, nil
 }
 
 // resetReenables tells whether resetting a client's traffic should also switch
@@ -696,6 +699,7 @@ func (s *ClientService) ResetAllClientsTraffic() ([]uint, error) {
 	db := database.GetDB()
 	dt := time.Now().Unix()
 	var inboundIds []uint
+	changed := false
 
 	err := db.Transaction(func(tx *gorm.DB) error {
 		var reenabled []model.Client
@@ -734,12 +738,15 @@ func (s *ClientService) ResetAllClientsTraffic() ([]uint, error) {
 			}); err != nil {
 				return err
 			}
-			LastUpdate = dt
+			changed = true
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
+	}
+	if changed {
+		MarkUpdated()
 	}
 	return inboundIds, nil
 }

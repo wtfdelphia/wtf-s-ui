@@ -17,12 +17,9 @@ import (
 func TestEditOfEndpointHeldByRouteRestartsCore(t *testing.T) {
 	s := lifecycleService(t)
 	t.Cleanup(func() { _ = s.StopCore() })
-	err := s.SettingService.SetConfig(`{"log":{"level":"error"},"route":{"rules":[
+	setFullConfig(t, `{"log":{"level":"error"},"route":{"rules":[
 		{"preferred_by":["exit"],"outbound":"exit"}
 	]}}`)
-	if err != nil {
-		t.Fatal(err)
-	}
 	const key = "YAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk="
 	endpoint := func(id uint, tag string, mtu int, privateKey string) json.RawMessage {
 		data, _ := json.Marshal(map[string]any{
@@ -84,7 +81,8 @@ func TestEditOfEndpointHeldByRouteRestartsCore(t *testing.T) {
 	if inCore(box, "exit") != any(exit) {
 		t.Fatal("the held endpoint was replaced in the running core")
 	}
-	deadline := time.Now().Add(10 * time.Second)
+	// A WireGuard stack takes seconds to start under the race detector
+	deadline := time.Now().Add(40 * time.Second)
 	for corePtr.GetInstance() == box || corePtr.GetInstance() == nil {
 		if time.Now().After(deadline) {
 			t.Fatal("the core was not restarted after the edit of the held endpoint")

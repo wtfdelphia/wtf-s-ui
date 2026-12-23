@@ -109,7 +109,7 @@ func (a *APIv2Handler) getHandler(c *gin.Context) {
 	switch action {
 	case "load":
 		a.ApiService.LoadData(c)
-	case "inbounds", "outbounds", "endpoints", "services", "tls", "clients", "config", "servers":
+	case "inbounds", "outbounds", "endpoints", "services", "tls", "clients", "config", "servers", "rules", "dnsservers", "dnsrules":
 		err := a.ApiService.LoadPartialData(c, []string{action})
 		if err != nil {
 			jsonMsg(c, action, err)
