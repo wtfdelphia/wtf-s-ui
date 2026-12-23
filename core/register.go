@@ -2,10 +2,14 @@ package core
 
 import (
 	suiAnytls "github.com/alireza0/s-ui/core/protocol/anytls"
+	suiHttp "github.com/alireza0/s-ui/core/protocol/http"
 	suiHysteria "github.com/alireza0/s-ui/core/protocol/hysteria"
 	suiHysteria2 "github.com/alireza0/s-ui/core/protocol/hysteria2"
+	suiMixed "github.com/alireza0/s-ui/core/protocol/mixed"
+	suiNaive "github.com/alireza0/s-ui/core/protocol/naive"
 	suiShadowsocks "github.com/alireza0/s-ui/core/protocol/shadowsocks"
 	suiSnell "github.com/alireza0/s-ui/core/protocol/snell"
+	suiSocks "github.com/alireza0/s-ui/core/protocol/socks"
 	suiTrojan "github.com/alireza0/s-ui/core/protocol/trojan"
 	suiTuic "github.com/alireza0/s-ui/core/protocol/tuic"
 	suiVless "github.com/alireza0/s-ui/core/protocol/vless"
@@ -32,8 +36,6 @@ import (
 	"github.com/sagernet/sing-box/protocol/http"
 	"github.com/sagernet/sing-box/protocol/hysteria"
 	"github.com/sagernet/sing-box/protocol/hysteria2"
-	"github.com/sagernet/sing-box/protocol/mixed"
-	"github.com/sagernet/sing-box/protocol/naive"
 	_ "github.com/sagernet/sing-box/protocol/naive/quic"
 	"github.com/sagernet/sing-box/protocol/redirect"
 	"github.com/sagernet/sing-box/protocol/shadowsocks"
@@ -49,11 +51,8 @@ import (
 	"github.com/sagernet/sing-box/protocol/vmess"
 	"github.com/sagernet/sing-box/protocol/wireguard"
 	"github.com/sagernet/sing-box/service/api"
-	"github.com/sagernet/sing-box/service/ccm"
-	"github.com/sagernet/sing-box/service/ocm"
 	originca "github.com/sagernet/sing-box/service/origin_ca"
 	"github.com/sagernet/sing-box/service/resolved"
-	"github.com/sagernet/sing-box/service/ssmapi"
 	_ "github.com/sagernet/sing-box/transport/v2rayquic"
 )
 
@@ -65,15 +64,15 @@ func InboundRegistry() *inbound.Registry {
 	redirect.RegisterTProxy(registry)
 	direct.RegisterInbound(registry)
 
-	socks.RegisterInbound(registry)
-	http.RegisterInbound(registry)
-	mixed.RegisterInbound(registry)
+	suiSocks.RegisterInbound(registry)
+	suiHttp.RegisterInbound(registry)
+	suiMixed.RegisterInbound(registry)
 
 	suiShadowsocks.RegisterInbound(registry)
 	suiSnell.RegisterInbound(registry)
 	suiVmess.RegisterInbound(registry)
 	suiTrojan.RegisterInbound(registry)
-	naive.RegisterInbound(registry)
+	suiNaive.RegisterInbound(registry)
 	shadowtls.RegisterInbound(registry)
 	suiVless.RegisterInbound(registry)
 	suiAnytls.RegisterInbound(registry)
@@ -157,11 +156,10 @@ func ServiceRegistry() *service.Registry {
 
 	api.RegisterService(registry)
 	resolved.RegisterService(registry)
-	ssmapi.RegisterService(registry)
+	registerSSMAPIService(registry)
+	hysteria2.RegisterRealmService(registry)
 
 	registerDERPService(registry)
-	ccm.RegisterService(registry)
-	ocm.RegisterService(registry)
 	registerOOMKillerService(registry)
 	registerUSBIPServices(registry)
 

@@ -36,22 +36,50 @@ type StatsService struct {
 }
 
 func (s *StatsService) SaveStats(enableTraffic bool, bucketSeconds int64) error {
-	if corePtr == nil || !corePtr.IsRunning() {
+	if corePtr == nil {
 		return nil
 	}
-	box := corePtr.GetInstance()
-	if box == nil {
-		return nil
-	}
-	st := box.SessionTracker()
-	if st == nil {
-		return nil
-	}
-	drained := st.GetStats()
+	// Not only when the core runs: a start that failed can have relayed client
+	// traffic first, and the core keeps those counters until they are collected.
+	return s.saveDrained(corePtr.DrainStats(), enableTraffic, bucketSeconds)
+}
 
+// saveStoppedStats charges the traffic a core instance counted after the last
+// SaveStats and before it was stopped. The counters belong to the instance and
+// SaveStats looks at a running core only, so every stop has to come through
+// here, otherwise nobody pays for those bytes.
+func (s *StatsService) saveStoppedStats(box *core.Box) error {
+	if box == nil || box.SessionTracker() == nil {
+		return nil
+	}
+	drained := *box.SessionTracker().GetStats()
+	if len(drained) == 0 {
+		return nil
+	}
+	// Read again here: the stats job got these two settings when it started.
+	settings := &SettingService{}
+	trafficAge, err := settings.GetTrafficAge()
+	var bucketSeconds int64
+	if err == nil {
+		bucketSeconds, err = settings.GetStatsBucketSeconds()
+	}
+	if err != nil {
+		// The counters are already zero, so the rows are kept for the next
+		// cycle, the same way a failed commit keeps them.
+		statsMu.Lock()
+		pendingStats = append(pendingStats, drained...)
+		statsMu.Unlock()
+		return err
+	}
+	return s.saveDrained(drained, trafficAge > 0, bucketSeconds)
+}
+
+// saveDrained commits traffic that was drained from a core's counters.
+func (s *StatsService) saveDrained(drained []model.Stats, enableTraffic bool, bucketSeconds int64) error {
 	statsMu.Lock()
-	// Anything a previous cycle could not commit goes in ahead of this one.
-	batch := append(pendingStats, (*drained)...)
+	// Anything a previous cycle could not commit goes in ahead of this one,
+	// folded so a run of failed cycles cannot grow it without bound (#1294).
+	batch := mergeStats(append(pendingStats, drained...))
 	pendingStats = nil
 	online := &onlines{}
 	statsMu.Unlock()
@@ -77,8 +105,9 @@ func (s *StatsService) SaveStats(enableTraffic bool, bucketSeconds int64) error 
 		statsMu.Lock()
 		if err != nil {
 			// Hold the drained traffic for the next cycle rather than dropping
-			// it on the floor.
-			pendingStats = batch
+			// it on the floor. Added to what is held, not assigned: a stop of
+			// the core saves next to the stats job, and both may fail.
+			pendingStats = append(batch, pendingStats...)
 		} else {
 			onlineResources = online
 		}
@@ -147,12 +176,42 @@ func (s *StatsService) SaveStats(enableTraffic bool, bucketSeconds int64) error 
 	bucket := now - (now % bucketSeconds)
 	for i := range batch {
 		batch[i].DateTime = bucket
+		// Rows held from a failed cycle still carry the id the insert wrote
+		// back into them. In a later bucket that id belongs to another row, so
+		// keeping it fails this cycle and every one after it.
+		batch[i].Id = 0
 	}
 	err = tx.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "resource"}, {Name: "tag"}, {Name: "date_time"}, {Name: "direction"}},
 		DoUpdates: clause.Assignments(map[string]interface{}{"traffic": gorm.Expr("stats.traffic + excluded.traffic")}),
-	}).Create(&batch).Error
+	}).CreateInBatches(&batch, statsInsertBatch).Error
 	return err
+}
+
+// Rows per INSERT, well under SQLite's 32766 bound variables at 5 per row, so
+// a server with thousands of active users still saves in one cycle.
+const statsInsertBatch = 1000
+
+// mergeStats folds rows of the same (resource, tag, direction) into one. Every
+// row is stamped with the current bucket before the insert, so nothing is lost.
+func mergeStats(rows []model.Stats) []model.Stats {
+	type key struct {
+		resource  string
+		tag       string
+		direction bool
+	}
+	index := make(map[key]int, len(rows))
+	merged := make([]model.Stats, 0, len(rows))
+	for _, row := range rows {
+		k := key{row.Resource, row.Tag, row.Direction}
+		if i, ok := index[k]; ok {
+			merged[i].Traffic += row.Traffic
+			continue
+		}
+		index[k] = len(merged)
+		merged = append(merged, row)
+	}
+	return merged
 }
 
 func (s *StatsService) GetStats(resource string, tag string, limit int, start int64, end int64) (any, error) {

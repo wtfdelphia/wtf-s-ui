@@ -18,6 +18,33 @@ type Link struct {
 type LinkService struct {
 }
 
+// maxOutboundDepth is the number of levels an external outbound may nest. The
+// deepest shape handled here, an XHTTP transport carrying Xray download
+// settings, uses half of that. Both the JSON and the Clash subscription are
+// written indented, so every level adds to every line below it -- a provider
+// that nested one value thousands of levels deep made tens of kilobytes grow
+// into hundreds of megabytes, and the process ran out of memory.
+const maxOutboundDepth = 16
+
+// nestsWithin reports whether every value in v is at most depth levels down.
+func nestsWithin(v interface{}, depth int) bool {
+	switch value := v.(type) {
+	case map[string]interface{}:
+		for _, item := range value {
+			if depth == 0 || !nestsWithin(item, depth-1) {
+				return false
+			}
+		}
+	case []interface{}:
+		for _, item := range value {
+			if depth == 0 || !nestsWithin(item, depth-1) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (s *LinkService) GetLinks(linkJson *json.RawMessage, types string, clientInfo string) []string {
 	links := []Link{}
 	var result []string
@@ -42,6 +69,14 @@ func (s *LinkService) GetLinks(linkJson *json.RawMessage, types string, clientIn
 }
 
 func (s *LinkService) GetExternalOutbounds(linkJson *json.RawMessage) ([]map[string]interface{}, []string) {
+	return s.getExternalOutbounds(linkJson, false)
+}
+
+func (s *LinkService) GetExternalOutboundsForClash(linkJson *json.RawMessage) ([]map[string]interface{}, []string) {
+	return s.getExternalOutbounds(linkJson, true)
+}
+
+func (s *LinkService) getExternalOutbounds(linkJson *json.RawMessage, forClash bool) ([]map[string]interface{}, []string) {
 	links := []Link{}
 	err := json.Unmarshal(*linkJson, &links)
 	if err != nil {
@@ -50,26 +85,40 @@ func (s *LinkService) GetExternalOutbounds(linkJson *json.RawMessage) ([]map[str
 
 	var outbounds []map[string]interface{}
 	var tags []string
+	parseOutbound := util.GetOutbound
+	parseSub := util.GetExternalSub
+	if forClash {
+		parseOutbound = util.GetOutboundForClash
+		parseSub = util.GetExternalSubForClash
+	}
 
 	for _, link := range links {
 		switch link.Type {
 		case "external":
-			outbound, tag, err := util.GetOutbound(link.Uri, 0)
-			if err == nil && outbound != nil && len(tag) > 0 {
+			outbound, tag, err := parseOutbound(link.Uri, 0)
+			if err == nil && outbound != nil && len(tag) > 0 && nestsWithin(*outbound, maxOutboundDepth) {
 				outbounds = append(outbounds, *outbound)
 				tags = append(tags, tag)
 			}
 		case "sub":
-			subOutbounds, err := util.GetExternalSub(link.Uri)
+			subOutbounds, err := parseSub(link.Uri)
 			if err != nil {
 				logger.Warning("sub: Error getting external sub:", err)
 				continue
 			}
+			tooDeep := 0
 			for _, outbound := range subOutbounds {
+				if !nestsWithin(outbound, maxOutboundDepth) {
+					tooDeep++
+					continue
+				}
 				if tag, _ := outbound["tag"].(string); len(tag) > 0 {
 					outbounds = append(outbounds, outbound)
 					tags = append(tags, tag)
 				}
+			}
+			if tooDeep > 0 {
+				logger.Warningf("sub: skipped %d external outbounds nested deeper than %d levels", tooDeep, maxOutboundDepth)
 			}
 		}
 	}

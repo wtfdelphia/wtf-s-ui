@@ -23,20 +23,11 @@ import (
 
 	"github.com/gin-contrib/gzip"
 	"github.com/gin-contrib/sessions"
-	"github.com/gin-contrib/sessions/cookie"
 	"github.com/gin-gonic/gin"
 )
 
 //go:embed *
 var content embed.FS
-
-// trustedProxies are the peers whose X-Forwarded-* headers are believed: the
-// loopback and private ranges a reverse proxy in front of the panel lives in.
-var trustedProxies = []string{
-	"127.0.0.0/8", "::1/128",
-	"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7",
-	"169.254.0.0/16", "fe80::/10",
-}
 
 type Server struct {
 	httpServer     *http.Server
@@ -54,7 +45,7 @@ func NewServer() *Server {
 	}
 }
 
-func (s *Server) initRouter() (*gin.Engine, error) {
+func (s *Server) initRouter() (http.Handler, error) {
 	if config.IsDebug() {
 		gin.SetMode(gin.DebugMode)
 	} else {
@@ -66,10 +57,15 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 	engine := gin.Default()
 
 	// gin trusts every proxy by default, so any client could set
-	// X-Forwarded-For and forge the address written to the login log. Only a
-	// loopback or private peer is a plausible reverse proxy; a direct client
-	// from the internet is now reported by its real address.
-	if err := engine.SetTrustedProxies(trustedProxies); err != nil {
+	// X-Forwarded-For and forge the address written to the login log and the
+	// one the login limiter counts against. Only the proxies the operator
+	// named are believed; by default, one on the same host.
+	trusted, err := s.settingService.GetTrustedProxies()
+	if err != nil {
+		logger.Warning("invalid trustedProxies setting, trusting only loopback: ", err)
+		trusted, _ = service.ParseTrustedProxies(service.DefaultTrustedProxies)
+	}
+	if err := api.SetTrustedProxies(engine, trusted); err != nil {
 		return nil, err
 	}
 
@@ -91,16 +87,12 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 		return nil, err
 	}
 
-	if webDomain != "" {
-		engine.Use(middleware.DomainValidator(webDomain))
-	}
-
 	secret, err := s.settingService.GetSecret()
 	if err != nil {
 		return nil, err
 	}
 
-	engine.Use(gzip.Gzip(gzip.DefaultCompression))
+	engine.Use(middleware.BufferResponse, gzip.Gzip(gzip.DefaultCompression))
 	assetsBasePath := base_url + "assets/"
 
 	sessionMaxAge, err := s.settingService.GetSessionMaxAge()
@@ -108,13 +100,29 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 		return nil, err
 	}
 
-	store := cookie.NewStore(secret)
 	// The per-session options set at login only reach the cookie the login
 	// response writes. Without the same lifetime on the store, every later
 	// response rewrote the cookie as a session cookie, so "remember me" lasted
 	// until the browser was closed whatever the operator configured.
-	store.Options(api.BaseSessionOptions(sessionMaxAge))
+	store := api.NewSessionStore(secret, sessionMaxAge)
 	engine.Use(sessions.Sessions("s-ui", store))
+
+	// The panel is an admin surface: nothing may frame it, guess its
+	// content types, or learn panel URLs from a Referer. A page the
+	// operator visits while logged in could otherwise embed the panel
+	// and clickjack it -- the SameOrigin middleware does not stop that,
+	// because a click inside a frame posts with the panel's own Origin.
+	// The CSP is only frame-ancestors on purpose: a fuller policy has to
+	// be fitted to the built frontend (its inline BASE_URL script,
+	// Vuetify's inline styles) without breaking it, which is a frontend
+	// change, not a header change.
+	engine.Use(func(c *gin.Context) {
+		c.Header("Content-Security-Policy", "frame-ancestors 'none'")
+		c.Header("X-Frame-Options", "DENY")
+		c.Header("X-Content-Type-Options", "nosniff")
+		c.Header("Referrer-Policy", "same-origin")
+		c.Next()
+	})
 
 	engine.Use(func(c *gin.Context) {
 		uri := c.Request.RequestURI
@@ -143,6 +151,13 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 	// Serve index.html as the entry point
 	// Handle all other routes by serving index.html
 	engine.NoRoute(func(c *gin.Context) {
+		// A request for a file that assets/ does not have lands here too,
+		// and by then its path has already earned it the one-year lifetime.
+		// Nothing answered below is that asset; it all depends on the
+		// session and on the running version. A shared cache that stored
+		// the login redirect under the name of the next release's script
+		// would hand it out instead of the script once the panel is updated.
+		c.Header("Cache-Control", "no-store")
 		if c.Request.URL.Path == strings.TrimSuffix(base_url, "/") {
 			c.Redirect(http.StatusTemporaryRedirect, base_url)
 			return
@@ -164,6 +179,12 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 		c.Header("Cache-Control", "no-store")
 		c.HTML(http.StatusOK, "index.html", gin.H{"BASE_URL": base_url})
 	})
+
+	if webDomain != "" {
+		// Wrapped around the engine rather than added with engine.Use:
+		// gin answers some requests without running any middleware.
+		return middleware.DomainValidator(webDomain, engine), nil
+	}
 
 	return engine, nil
 }
@@ -259,6 +280,11 @@ func (s *Server) Stop() error {
 		err = s.httpServer.Shutdown(shutdownCtx)
 		cancelShutdown()
 		if err != nil {
+			// Shutdown only stops waiting at its deadline; connections with a
+			// request in progress stay open. Close them here, or such a request
+			// keeps running in the old handlers after an in-process restart,
+			// admitted by a session secret and API tokens that may since be gone.
+			_ = s.httpServer.Close()
 			s.cancel()
 			if s.listener != nil {
 				_ = s.listener.Close()

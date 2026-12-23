@@ -1,9 +1,17 @@
 package core
 
 import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing/service"
 )
 
 // No inbounds: a real Box builds and starts, binds no ports, cycles cheaply.
@@ -14,9 +22,6 @@ const emptyCoreConfig = `{"log":{"level":"error"}}`
 // used to have no mutex, so this tripped -race on both fields. Without -race it
 // only proves the accessors do not panic.
 func TestCoreConcurrentLifecycle(t *testing.T) {
-	if raceEnabled {
-		t.Skip("starting a Box trips sing-box's own race in route.NetworkManager; see race_on_test.go")
-	}
 	c := NewCore()
 	t.Cleanup(func() { _ = c.Stop() })
 
@@ -64,9 +69,6 @@ func TestCoreConcurrentLifecycle(t *testing.T) {
 // The accessors must agree across a full cycle, and a second Stop must be
 // harmless: three separate paths reach it.
 func TestCoreStartStopState(t *testing.T) {
-	if raceEnabled {
-		t.Skip("starting a Box trips sing-box's own race in route.NetworkManager; see race_on_test.go")
-	}
 	c := NewCore()
 
 	if c.IsRunning() {
@@ -150,9 +152,9 @@ func TestFailedStartLeavesNoInstance(t *testing.T) {
 	}
 }
 
-// Core's own mutex without starting a Box, so this runs under -race where the
-// tests above cannot. The invariant is the one the lock-free struct broke: no
-// caller may observe isRunning true together with a nil instance.
+// Core's own mutex without starting a Box, so it hammers the lock far harder
+// than the tests above can. The invariant is the one the lock-free struct
+// broke: no caller may observe isRunning true together with a nil instance.
 func TestCoreLockConcurrency(t *testing.T) {
 	c := NewCore()
 
@@ -198,4 +200,142 @@ func TestCoreLockConcurrency(t *testing.T) {
 	writers.Wait()
 	close(stop)
 	readers.Wait()
+}
+
+// A part that a box registers only because its config enables it has to end
+// with that box. All boxes once wrote into the registry of Core.ctx, so a CA
+// removed from the certificate section was trusted by each later core for as
+// long as the process ran; NTP time and the cache file stayed the same way.
+func TestCoreRestartDropsCertificateStore(t *testing.T) {
+	c := NewCore()
+	t.Cleanup(func() { _ = c.Stop() })
+
+	const withStore = `{"log":{"level":"error"},"certificate":{"store":"none"}}`
+	if err := c.Start([]byte(withStore)); err != nil {
+		t.Fatalf("start with a certificate store: %v", err)
+	}
+	if service.FromContext[adapter.CertificateStore](c.GetInstance().scope.Context()) == nil {
+		t.Fatal("the box did not register the certificate store it was configured with")
+	}
+	if err := c.Stop(); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+
+	if err := c.Start([]byte(emptyCoreConfig)); err != nil {
+		t.Fatalf("start without it: %v", err)
+	}
+	if service.FromContext[adapter.CertificateStore](c.GetInstance().scope.Context()) != nil {
+		t.Error("the certificate store of the previous box is still registered")
+	}
+	if service.FromContext[adapter.CertificateStore](c.GetCtx()) != nil {
+		t.Error("a box registered its certificate store in the core's own context")
+	}
+}
+
+// dashboardConfig has one mixed inbound and a Clash API with an external UI
+// directory that does not exist, which makes sing-box fetch the UI from host.
+func dashboardConfig(t *testing.T, inbound int, controller int, host string) []byte {
+	t.Helper()
+	return []byte(fmt.Sprintf(`{"log":{"level":"error"},
+		"inbounds":[{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":%d}],
+		"experimental":{"clash_api":{"external_controller":"127.0.0.1:%d","external_ui":%q,"external_ui_download_url":%q}}}`,
+		inbound, controller, filepath.Join(t.TempDir(), "dashboard"), host))
+}
+
+// A box listens on its inbounds well before its start is over, and the final
+// stage may block on a remote host: the Clash API fetches its dashboard there
+// without a timeout. Core used to publish the box only once that had returned,
+// so while the host said nothing the panel took the core for stopped and its
+// clients were served all the same: no traffic charged, no quota or expiry
+// enforced, no way to remove them.
+func TestBoxIsPublishedWhileTheDashboardDownloadWaits(t *testing.T) {
+	asked := make(chan struct{}, 1)
+	answer := make(chan struct{})
+	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked <- struct{}{}
+		<-answer
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(host.Close)
+	answerNow := sync.OnceFunc(func() { close(answer) })
+
+	inbound, controller := freePort(t), freePort(t)
+	config := dashboardConfig(t, inbound, controller, host.URL)
+	c := NewCore()
+	started := make(chan error, 1)
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		started <- c.Start(config)
+	}()
+	t.Cleanup(func() {
+		// The host answers before anything else: Stop only finds the box
+		// to close once a start that is still waiting has returned.
+		answerNow()
+		select {
+		case <-returned:
+		case <-time.After(10 * time.Second):
+		}
+		_ = c.Stop()
+	})
+
+	select {
+	case <-asked:
+	case err := <-started:
+		t.Fatalf("the start did not wait for the dashboard: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the dashboard was not asked for")
+	}
+	if !portBound(inbound) {
+		t.Fatal("expected the inbound to be open while the start waits")
+	}
+	if !c.IsRunning() || c.GetInstance() == nil {
+		t.Fatal("the box that serves clients is not published while its start waits for the dashboard")
+	}
+	// Published has to mean reachable: removing an inbound at this point
+	// closes it at once, without waiting for the host to answer.
+	if err := c.RemoveInbound("in"); err != nil {
+		t.Fatalf("remove the inbound while the start waits: %v", err)
+	}
+	if portBound(inbound) {
+		t.Fatal("the removed inbound is still open while the start waits")
+	}
+
+	// sing-box only logs a download that fails, and the start carries on.
+	answerNow()
+	select {
+	case err := <-started:
+		if err != nil {
+			t.Fatalf("start: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the start did not return after the dashboard host answered")
+	}
+	if !c.IsRunning() || !portBound(controller) {
+		t.Fatal("the core is not running with its controller after the start")
+	}
+}
+
+// The final stage runs on a box that is already published, and it can fail. A
+// failure there has to take the box back and close it, exactly as a failure in
+// an earlier stage leaves nothing behind.
+func TestFailedLastStageWithdrawsTheBox(t *testing.T) {
+	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(host.Close)
+
+	// The controller is given the inbound's port, so it cannot listen.
+	inbound := freePort(t)
+	c := NewCore()
+	t.Cleanup(func() { _ = c.Stop() })
+	if err := c.Start(dashboardConfig(t, inbound, inbound, host.URL)); err == nil {
+		t.Fatal("the start succeeded with a controller that cannot listen")
+	}
+	if c.IsRunning() || c.GetInstance() != nil {
+		t.Fatal("a failed start left its box published")
+	}
+	if portBound(inbound) {
+		t.Fatal("a failed start left its inbound open")
+	}
 }

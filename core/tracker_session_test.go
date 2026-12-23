@@ -2,7 +2,10 @@ package core
 
 import (
 	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
@@ -137,6 +140,33 @@ func TestSessionTrackerCloseByInboundUsers(t *testing.T) {
 	}
 }
 
+func TestSessionTrackerCloseByInboundUser(t *testing.T) {
+	tracker := NewSessionTracker()
+	aliceClient, aliceConn := trackConn(t, tracker, "in", "alice")
+	defer aliceClient.Close()
+	bobClient, bobConn := trackConn(t, tracker, "in", "bob")
+	defer bobClient.Close()
+	defer bobConn.Close()
+	otherClient, otherConn := trackConn(t, tracker, "other", "alice")
+	defer otherClient.Close()
+	defer otherConn.Close()
+
+	// The cut is limited to the one user on the one inbound where the
+	// credential changed.
+	if closed := tracker.CloseByInboundUser("in", "alice"); closed != 1 {
+		t.Fatalf("expected 1 closed session, got %d", closed)
+	}
+	if _, err := aliceConn.Read(make([]byte, 1)); err == nil {
+		t.Fatal("expected alice's connection to be closed")
+	}
+	if sessions := tracker.Sessions(); len(sessions) != 2 {
+		t.Fatalf("expected 2 remaining sessions, got %d", len(sessions))
+	}
+	if tracker.CloseByInboundUser("in", "") != 0 {
+		t.Fatal("expected an empty user name to close nothing")
+	}
+}
+
 func TestSessionTrackerCloseByUser(t *testing.T) {
 	tracker := NewSessionTracker()
 	aliceOne, aliceConnOne := trackConn(t, tracker, "in", "alice")
@@ -159,5 +189,117 @@ func TestSessionTrackerCloseByUser(t *testing.T) {
 	}
 	if tracker.CloseByUser("alice") != 0 {
 		t.Fatal("expected no sessions left for alice")
+	}
+}
+
+// stuckConn stands for a connection whose Close blocks on a write that the
+// peer never takes, as a TLS connection's can. Only a write deadline frees it.
+type stuckConn struct {
+	net.Conn
+	deadline chan struct{}
+}
+
+func (c *stuckConn) SetWriteDeadline(deadline time.Time) error {
+	select {
+	case c.deadline <- struct{}{}:
+	default:
+	}
+	return c.Conn.SetWriteDeadline(deadline)
+}
+
+func (c *stuckConn) Close() error {
+	<-c.deadline
+	return c.Conn.Close()
+}
+
+// A connection whose close is stuck on its peer delays neither the caller,
+// which holds the panel's database transaction, nor the closing of the other
+// connections, and is itself closed once its write has been abandoned.
+func TestSessionTrackerCloseDoesNotWaitForStuckConn(t *testing.T) {
+	tracker := NewSessionTracker()
+	stuckClient, stuckServer := net.Pipe()
+	defer stuckClient.Close()
+	metadata := adapter.InboundContext{Inbound: "in", User: "alice"}
+	stuck := tracker.RoutedConnection(t.Context(), &stuckConn{Conn: stuckServer, deadline: make(chan struct{}, 1)}, metadata, nil, nil)
+	otherClient, other := trackConn(t, tracker, "in", "alice")
+	defer otherClient.Close()
+
+	closed := make(chan int, 1)
+	go func() {
+		closed <- tracker.CloseByUser("alice")
+	}()
+	select {
+	case count := <-closed:
+		if count != 2 {
+			t.Fatalf("expected 2 closed sessions, got %d", count)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("expected CloseByUser to return while a connection is still closing")
+	}
+	if _, err := other.Read(make([]byte, 1)); err == nil {
+		t.Fatal("expected the other connection to be closed")
+	}
+	if _, err := stuck.Read(make([]byte, 1)); err == nil {
+		t.Fatal("expected the stuck connection to be closed in the end")
+	}
+}
+
+// closeRecorder stands in for a connection and records only that Close ran.
+type closeRecorder struct {
+	net.Conn
+	closed atomic.Bool
+}
+
+func (c *closeRecorder) Close() error {
+	c.closed.Store(true)
+	return nil
+}
+
+// Whatever a sweep removes from the tracker it must also close, even a session
+// being opened while the sweep runs: removed but left open, it is beyond every
+// later disconnect, disable or delete, and the user keeps that connection.
+func TestSessionTrackerClosesSessionsOpenedDuringSweep(t *testing.T) {
+	tracker := NewSessionTracker()
+	metadata := adapter.InboundContext{Inbound: "in", User: "alice"}
+	outbound := &testOutbound{tag: "direct"}
+
+	stop := make(chan struct{})
+	var sweeping sync.WaitGroup
+	sweeping.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				tracker.CloseByUser("alice")
+			}
+		}
+	})
+	var opening sync.WaitGroup
+	conns := make([][]*closeRecorder, 4)
+	for i := range conns {
+		opening.Go(func() {
+			for range 5000 {
+				conn := &closeRecorder{}
+				tracker.RoutedConnection(t.Context(), conn, metadata, nil, outbound)
+				conns[i] = append(conns[i], conn)
+			}
+		})
+	}
+	opening.Wait()
+	close(stop)
+	sweeping.Wait()
+	tracker.CloseByUser("alice")
+
+	open := 0
+	for _, opened := range conns {
+		for _, conn := range opened {
+			if !conn.closed.Load() {
+				open++
+			}
+		}
+	}
+	if open != 0 {
+		t.Fatalf("%d connections were dropped by the tracker without being closed", open)
 	}
 }

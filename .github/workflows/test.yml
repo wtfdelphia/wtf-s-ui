@@ -10,10 +10,18 @@ on:
 permissions:
   contents: read
 
+# Three independent jobs, so the race run does not wait on the plain one and a
+# formatting slip fails in seconds. A caller's `needs` waits for all of them.
+#
+# Caches: the module cache is the one release.yml uses, shared by key. Each job
+# keeps its own build cache, since vet, test and -race compile different
+# objects, keyed on what decides the dependency objects. Only main saves: a
+# pull request's cache is scoped to that pull request, reaches nobody else and
+# would push main's out of the repository's 10 GB.
 jobs:
-  test:
-    name: test
-    runs-on: ubuntu-latest
+  lint:
+    name: lint
+    runs-on: ubuntu-26.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -23,6 +31,40 @@ jobs:
         with:
           cache: false
           go-version-file: go.mod
+
+      - name: Locate Go caches
+        id: go-env
+        run: |
+          echo "modcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Go module cache
+        id: go-mod-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ steps.go-env.outputs.modcache }}
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
+
+      - name: Restore Go build cache
+        id: go-build-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ steps.go-env.outputs.gocache }}
+          key: go-build-${{ runner.os }}-lint-${{ hashFiles('go.sum', 'build-tags.sh') }}
+          restore-keys: go-build-${{ runner.os }}-lint-
+
+      # Every module, not only the host's: the release builds restore this
+      # same key and need the other platforms' cronet libraries in it.
+      - name: Download Go modules
+        if: steps.go-mod-cache.outputs.cache-hit != 'true'
+        run: go mod download
+
+      - name: Save Go module cache
+        if: github.ref == 'refs/heads/main' && steps.go-mod-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ steps.go-env.outputs.modcache }}
+          key: ${{ steps.go-mod-cache.outputs.cache-primary-key }}
 
       - name: Check formatting
         run: |
@@ -53,6 +95,46 @@ jobs:
             exit 1
           fi
 
+      - name: Save Go build cache
+        if: github.ref == 'refs/heads/main' && steps.go-build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ steps.go-env.outputs.gocache }}
+          key: ${{ steps.go-build-cache.outputs.cache-primary-key }}
+
+  test:
+    name: test
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Setup Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          cache: false
+          go-version-file: go.mod
+
+      - name: Locate Go caches
+        id: go-env
+        run: |
+          echo "modcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Go module cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ steps.go-env.outputs.modcache }}
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
+
+      - name: Restore Go build cache
+        id: go-build-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ steps.go-env.outputs.gocache }}
+          key: go-build-${{ runner.os }}-test-${{ hashFiles('go.sum', 'build-tags.sh') }}
+          restore-keys: go-build-${{ runner.os }}-test-
+
       # "test", not "dev": same protocols, minus the cronet tags no stock
       # toolchain can link. It is what release.yml builds for armv6/armv5/s390x.
       - name: Test
@@ -60,13 +142,58 @@ jobs:
           set -e
           . ./build-tags.sh
           TAGS=$(tags_for test)
-          go test -tags "$TAGS" ./...
+          go test -tags "$TAGS" -ldflags "$(ldflags_for test)" ./...
 
-      # Scoped to the packages that are clean today, so this fails on a race we
-      # introduce rather than the known upstream one in route.NetworkManager.
+      - name: Save Go build cache
+        if: github.ref == 'refs/heads/main' && steps.go-build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ steps.go-env.outputs.gocache }}
+          key: ${{ steps.go-build-cache.outputs.cache-primary-key }}
+
+  race:
+    name: race
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Setup Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          cache: false
+          go-version-file: go.mod
+
+      - name: Locate Go caches
+        id: go-env
+        run: |
+          echo "modcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Go module cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ steps.go-env.outputs.modcache }}
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
+
+      - name: Restore Go build cache
+        id: go-build-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ steps.go-env.outputs.gocache }}
+          key: go-build-${{ runner.os }}-race-${{ hashFiles('go.sum', 'build-tags.sh') }}
+          restore-keys: go-build-${{ runner.os }}-race-
+
       - name: Test with race detector
         run: |
           set -e
           . ./build-tags.sh
           TAGS=$(tags_for test)
-          go test -race -short -tags "$TAGS" ./api/... ./service/... ./sub/... ./database/... ./util/... ./logger/... ./network/...
+          go test -race -short -tags "$TAGS" -ldflags "$(ldflags_for test)" ./...
+
+      - name: Save Go build cache
+        if: github.ref == 'refs/heads/main' && steps.go-build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ steps.go-env.outputs.gocache }}
+          key: ${{ steps.go-build-cache.outputs.cache-primary-key }}

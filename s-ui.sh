@@ -68,13 +68,18 @@ confirm() {
     fi
 }
 
-confirm_restart() {
-    confirm "Restart the ${1} service" "y"
-    if [[ $? == 0 ]]; then
-        restart
-    else
-        show_menu
-    fi
+# wait_status polls the service for up to ten seconds until check_status
+# returns the wanted code (0 running, 1 stopped). A single look after two
+# seconds reported a failure for a service that was only slow to come up.
+wait_status() {
+    for _ in 1 2 3 4 5; do
+        sleep 2
+        check_status "$1"
+        if [[ $? == "$2" ]]; then
+            return 0
+        fi
+    done
+    return 1
 }
 
 before_show_menu() {
@@ -105,7 +110,12 @@ fetch_script() {
 # run_installer [ARGS...]:取 latest tag 的 install.sh 执行,参数透传。
 run_installer() {
     local tag tmp
-    tag=$(latest_tag)
+    if [[ -n "$1" ]]; then
+        tag="$1"
+        [[ "$tag" == v* ]] || tag="v${tag}"
+    else
+        tag=$(latest_tag)
+    fi
     if [[ -z "$tag" ]]; then
         LOGE "Failed to resolve latest release tag, please check whether the machine can connect Github"
         return 1
@@ -115,15 +125,14 @@ run_installer() {
         LOGE "Failed to download install.sh (${tag}), please check whether the machine can connect Github"
         return 1
     fi
-    bash "$tmp" "$@"
+    bash "$tmp" "$tag"
     local rc=$?
     rm -f "$tmp"
     return $rc
 }
 
 install() {
-    run_installer
-    if [[ $? == 0 ]]; then
+    if run_installer; then
         if [[ $# == 0 ]]; then
             start
         else
@@ -141,15 +150,14 @@ update() {
         fi
         return 0
     fi
-    run_installer
-    if [[ $? == 0 ]]; then
+    if run_installer; then
         LOGI "Update is complete, Panel has automatically restarted "
         exit 0
     fi
 }
 
 custom_version() {
-    echo "Enter the panel version (like 0.0.1):"
+    echo "Enter the panel version (like v1.6.12-qs1):"
     read panel_version
 
     if [ -z "$panel_version" ]; then
@@ -176,7 +184,6 @@ uninstall() {
     else
         systemctl stop s-ui
         systemctl disable s-ui
-        # Kill anything still running from a deleted binary so the port frees up.
         pkill -9 -f '/usr/local/s-ui' 2>/dev/null
         rm -f /etc/systemd/system/s-ui.service
         rm -f /etc/systemd/system/multi-user.target.wants/s-ui.service
@@ -185,8 +192,6 @@ uninstall() {
     fi
     rm -rf /etc/s-ui/
     rm -rf /usr/local/s-ui/
-    # The menu script itself is /usr/bin/s-ui; remove it too so `s-ui` is gone
-    # after uninstall (the running copy lives in memory, so this is safe).
     rm -f /usr/bin/s-ui
 
     echo ""
@@ -208,10 +213,14 @@ reset_admin() {
 }
 
 set_admin() {
-    echo "It is not recommended to set admin's credentials to a complex text."
-    read -p "Please set up your username:" config_account
-    read -p "Please set up your password:" config_password
-    /usr/local/s-ui/sui admin -username ${config_account} -password ${config_password}
+    read -r -p "Please set up your username:" config_account
+    read -r -s -p "Please set up your password:" config_password
+    echo
+    if [[ -z "$config_account" || -z "$config_password" ]]; then
+        LOGE "Username and password can not be empty."
+    else
+        /usr/local/s-ui/sui admin -username "${config_account}" -password "${config_password}"
+    fi
     before_show_menu
 }
 
@@ -227,8 +236,8 @@ show_api_token() {
 
 view_admin() {
     /usr/local/s-ui/sui admin -show
-    show_api_token
     before_show_menu
+    show_api_token
 }
 
 reset_setting() {
@@ -241,30 +250,40 @@ reset_setting() {
 
 set_setting() {
     echo -e "Enter the ${yellow}panel port${plain} (leave blank for existing/default value):"
-    read config_port
+    read -r config_port
     echo -e "Enter the ${yellow}panel path${plain} (leave blank for existing/default value):"
-    read config_path
+    read -r config_path
+    echo -e "Enter the ${yellow}panel domain${plain} (leave blank for existing/default value):"
+    read -r config_domain
+    echo -e "Enter the ${yellow}panel cert file path${plain} (leave blank for existing/default value):"
+    read -r config_certFile
+    echo -e "Enter the ${yellow}panel key file path${plain} (leave blank for existing/default value):"
+    read -r config_keyFile
 
     echo -e "Enter the ${yellow}subscription port${plain} (leave blank for existing/default value):"
-    read config_subPort
-    echo -e "Enter the ${yellow}subscription path${plain} (leave blank for existing/default value):" 
-    read config_subPath
+    read -r config_subPort
+    echo -e "Enter the ${yellow}subscription path${plain} (leave blank for existing/default value):"
+    read -r config_subPath
 
     echo -e "${yellow}Initializing, please wait...${plain}"
-    params=""
-    [ -z "$config_port" ] || params="$params -port $config_port"
-    [ -z "$config_path" ] || params="$params -path $config_path"
-    [ -z "$config_subPort" ] || params="$params -subPort $config_subPort"
-    [ -z "$config_subPath" ] || params="$params -subPath $config_subPath"
-    /usr/local/s-ui/sui setting ${params}
+    # An array, not a string: a path with spaces must stay one argument.
+    params=()
+    [ -z "$config_port" ] || params+=(-port "$config_port")
+    [ -z "$config_path" ] || params+=(-path "$config_path")
+    [ -z "$config_domain" ] || params+=(-domain "$config_domain")
+    [ -z "$config_certFile" ] || params+=(-certFile "$config_certFile")
+    [ -z "$config_keyFile" ] || params+=(-keyFile "$config_keyFile")
+    [ -z "$config_subPort" ] || params+=(-subPort "$config_subPort")
+    [ -z "$config_subPath" ] || params+=(-subPath "$config_subPath")
+    /usr/local/s-ui/sui setting "${params[@]}"
     before_show_menu
 }
 
 view_setting() {
     /usr/local/s-ui/sui setting -show
     view_uri
-    show_api_token
     before_show_menu
+    show_api_token
 }
 
 view_uri() {
@@ -284,12 +303,10 @@ start() {
         LOGI -e "${1} is running, No need to start again, If you need to restart, please select restart"
     else
         svc_start $1
-        sleep 2
-        check_status $1
-        if [[ $? == 0 ]]; then
+        if wait_status $1 0; then
             LOGI "${1} Started Successfully"
         else
-            LOGE "Failed to start ${1}, Probably because it takes longer than two seconds to start, Please check the log information later"
+            LOGE "Failed to start ${1} within 10 seconds, Please check the log information later"
         fi
     fi
 
@@ -305,12 +322,10 @@ stop() {
         LOGI "${1} stopped, No need to stop again!"
     else
         svc_stop $1
-        sleep 2
-        check_status
-        if [[ $? == 1 ]]; then
+        if wait_status $1 1; then
             LOGI "${1} stopped successfully"
         else
-            LOGE "Failed to stop ${1}, Probably because the stop time exceeds two seconds, Please check the log information later"
+            LOGE "Failed to stop ${1} within 10 seconds, Please check the log information later"
         fi
     fi
 
@@ -321,12 +336,10 @@ stop() {
 
 restart() {
     svc_restart $1
-    sleep 2
-    check_status $1
-    if [[ $? == 0 ]]; then
+    if wait_status $1 0; then
         LOGI "${1} Restarted successfully"
     else
-        LOGE "Failed to restart ${1}, Probably because it takes longer than two seconds to start, Please check the log information later"
+        LOGE "Failed to restart ${1} within 10 seconds, Please check the log information later"
     fi
     if [[ $# == 1 ]]; then
         before_show_menu
@@ -376,17 +389,26 @@ show_log() {
 update_shell() {
     # Certificate verification stays on: this file is about to be installed as
     # /usr/bin/s-ui and run as root.
+    # The file comes from the latest release tag, not the floating main
+    # branch, and it is staged in a temp file first: wget straight onto
+    # /usr/bin/s-ui leaves a truncated root script behind when a transfer
+    # dies halfway, and the rename is what makes the swap atomic.
     local tag tmp
     tag=$(latest_tag)
-    tmp=$(mktemp /tmp/s-ui-shell.XXXXXX.sh)
-    if [[ -z "$tag" ]] || ! fetch_script "$tag" s-ui.sh "$tmp"; then
+    if [[ -z "$tag" ]]; then
+        echo ""
+        LOGE "Failed to get the release version, Please check whether the machine can connect Github"
+        before_show_menu
+        return 0
+    fi
+    tmp=$(mktemp /usr/bin/.s-ui.XXXXXX)
+    if ! fetch_script "$tag" s-ui.sh "$tmp"; then
         rm -f "$tmp"
         echo ""
         LOGE "Failed to download script, Please check whether the machine can connect Github"
         before_show_menu
     else
-        mv "$tmp" /usr/bin/s-ui
-        chmod +x /usr/bin/s-ui
+        chmod 755 "$tmp" && mv "$tmp" /usr/bin/s-ui
         LOGI "Upgrade script succeeded, Please rerun the script" && exit 0
     fi
 }
@@ -547,7 +569,7 @@ enable_bbr() {
     centos | almalinux | rocky | oracle)
         yum -y update && yum -y install ca-certificates
         ;;
-    fedora)
+    fedora | rhel)
         dnf -y update && dnf -y install ca-certificates
         ;;
     arch | manjaro | parch)
@@ -636,7 +658,7 @@ ssl_cert_issue() {
     centos | almalinux | rocky | oracle)
         yum -y update && yum -y install socat
         ;;
-    fedora)
+    fedora | rhel)
         dnf -y update && dnf -y install socat
         ;;
     arch | manjaro | parch)
@@ -987,8 +1009,8 @@ show_menu() {
   ${green}18.${plain} Enable or Disable BBR
   ${green}19.${plain} SSL Certificate Management
   ${green}20.${plain} Cloudflare SSL Certificate
-————————————————————————————————
   ${green}21.${plain} Update Menu Script
+————————————————————————————————
 ————————————————————————————————
  "
     show_status s-ui
@@ -1008,8 +1030,6 @@ show_menu() {
         check_install && custom_version
         ;;
     4)
-        # 卸载不设前置检查:装到一半失败时面板状态就是「未安装」,
-        # 再挡一道就成了死锁 —— 残留文件反而永远清不掉。
         uninstall
         ;;
     5)
