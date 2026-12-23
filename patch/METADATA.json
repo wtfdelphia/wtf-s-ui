@@ -1,0 +1,17 @@
+{
+  "repo_kind": "backend",
+  "base": "7cfb1a7",
+  "base_full": "7cfb1a730aa5156b62a156706b95b25ee187dd2b",
+  "up_ref": "up/main",
+  "up_sha": "dbc700ebcc46d7cc028d2eb564b49cda3f3e67a9",
+  "cloud_ref": "v1.6.12",
+  "cloud_sha": "48eb34cf1e529e361fdc5e9dd8133bf1d4bcb0d1",
+  "patch3_target": "48eb34cf1e529e361fdc5e9dd8133bf1d4bcb0d1",
+  "frontend_repo": "wtfdelphia/wtf-s-ui-frontend",
+  "frontend_branch": "dev-custom",
+  "frontend_sha": "fdf4de64c4b58e7d80736c11d8d8d0ee20954a1c",
+  "generated_at": "2026-12-23T11:21:44.832504+08:00",
+  "verified": true,
+  "dev_custom_sha": "c1a908117f9f5d2e98c7af2a461cf462cd469e9e",
+  "notes": "03 applied onto v1.6.12 (48eb34c) reproduces dev-custom tree (frontend gitlink fdf4de6 included). 2026-12-23 refresh after merging upstream v1.6.12 (frontend first, PR merge commits; dev-custom advances by merge, not rebase): 02 re-exported base->v1.6.12, 03 re-exported v1.6.12->dev-custom, 01 re-exported to current up/main dbc700e (qs49+ install.sh coexistence; substance already in dev-custom). cloud_ref is now the target release tag name. Previous patch set preserved by tag dev-patch-20261223. Rules doc written back to docs/ with deployment sections stripped (D4)."
+}
